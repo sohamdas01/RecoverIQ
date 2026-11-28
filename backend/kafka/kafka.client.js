@@ -56,7 +56,28 @@ export function createConsumer({ groupId }) {
       retries: 5,
     },
   });
+  // Test isolation interlock: an automated test process may only consume the dedicated test topics,
+  // so no test consumer (whatever its group id or start offset) can ever read real merchant events.
+  const subscribe = consumer.subscribe.bind(consumer);
+  consumer.subscribe = async (args = {}) => {
+    const topics = [args.topic, ...(args.topics || [])].filter(Boolean);
+    for (const t of topics) assertConsumableTopic(String(t));
+    return subscribe(args);
+  };
   return consumer;
+}
+
+export function isTestProcess() {
+  return Boolean(process.env.RECOVERIQ_TEST_RUN_ID || process.env.RECOVERIQ_TEST_TENANT_ID) && process.env.NODE_ENV !== 'production';
+}
+
+export function assertConsumableTopic(topic) {
+  if (isTestProcess() && !topic.startsWith(config.kafka.testTopicPrefix)) {
+    throw new Error(
+      `Refusing to consume '${topic}' from a test process: tests may only read '${config.kafka.testTopicPrefix}*' topics ` +
+      '(run them through tests/helpers/run-tests.mjs, which sets the test topics).'
+    );
+  }
 }
 
 /**

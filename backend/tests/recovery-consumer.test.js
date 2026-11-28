@@ -7,6 +7,7 @@ import {
   stopRecoveryConsumer,
 } from '../kafka/consumers/recovery.consumer.js';
 import { publishPaymentEvent } from '../kafka/producer.js';
+import { groupAtTopicEnd } from './helpers/kafka-fixtures.js';
 import {
   EVENT_TYPES,
   OUTCOME_TYPES,
@@ -254,7 +255,9 @@ describe('Step 4: Recovery Consumer & Pipeline Integration Tests', () => {
     await outcomeConsumer.subscribe({ topic: config.kafka.recoveryOutcomesTopic, fromBeginning: true });
 
     // 3. Start the real Recovery Worker Consumer
-    const recoveryWorker = await startRecoveryConsumer({ groupId: `test-rec-worker-${Date.now()}`, fromBeginning: true });
+    // The worker starts at the topic's current end: it must never re-run older (real) events.
+    const workerGroup = await groupAtTopicEnd(`test-rec-worker-${Date.now()}`, config.kafka.paymentEventsTopic);
+    const recoveryWorker = await startRecoveryConsumer({ groupId: workerGroup, fromBeginning: false });
     assert.ok(recoveryWorker, 'Recovery consumer should be running');
 
     const targetEventId = crypto.randomUUID();

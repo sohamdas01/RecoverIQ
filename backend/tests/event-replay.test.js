@@ -63,7 +63,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
     it('should find an existing DLQ event by ID', async () => {
       const originalEventId = crypto.randomUUID();
       const dlqResult = await routeToDlq({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         offset: '123',
         error: new Error('Simulated upstream failure'),
@@ -92,7 +92,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
       assert.ok(found);
       assert.strictEqual(found.eventId, dlqResult.eventId);
       assert.strictEqual(found.failureType, 'transient_exhausted');
-      assert.strictEqual(found.originalTopic, 'payment-events');
+      assert.strictEqual(found.originalTopic, config.kafka.paymentEventsTopic);
     });
 
     it('should return null when searching for a non-existent DLQ event', async () => {
@@ -148,7 +148,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
         eventId: crypto.randomUUID(),
         eventType: 'dead_letter.recorded',
         occurredAt: new Date().toISOString(),
-        originalTopic: 'payment-events',
+        originalTopic: config.kafka.paymentEventsTopic,
         failureType: 'poison_message',
         failureReason: 'Corrupted binary',
         originalPayload: 'NOT_VALID_JSON_CORRUPT',
@@ -173,7 +173,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
         eventId: crypto.randomUUID(),
         eventType: 'dead_letter.recorded',
         occurredAt: new Date().toISOString(),
-        originalTopic: 'payment-events',
+        originalTopic: config.kafka.paymentEventsTopic,
         failureType: 'schema_validation_error',
         failureReason: 'Missing fields',
         originalPayload: {
@@ -243,7 +243,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
       };
 
       const dlqResult = await routeToDlq({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         offset: '555',
         error: new Error('Temporary gateway timeout'),
@@ -273,7 +273,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
       assert.strictEqual(replayResult.originalEventId, originalEventId);
       assert.ok(replayResult.replayEventId);
       assert.notStrictEqual(replayResult.replayEventId, originalEventId);
-      assert.strictEqual(replayResult.targetTopic, 'payment-events');
+      assert.strictEqual(replayResult.targetTopic, config.kafka.paymentEventsTopic);
       assert.strictEqual(replayResult.status, 'replayed');
 
       // 3. Duplicate Replay Check (409 Conflict)
@@ -347,7 +347,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
 
       const originalEventId = crypto.randomUUID();
       const dlqResult = await routeToDlq({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 1,
         offset: '777',
         error: new Error('Temporary service unavailable'),
@@ -389,7 +389,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
       assert.strictEqual(data.dlqEventId, dlqResult.eventId);
       assert.strictEqual(data.originalEventId, originalEventId);
       assert.ok(data.replayEventId);
-      assert.strictEqual(data.targetTopic, 'payment-events');
+      assert.strictEqual(data.targetTopic, config.kafka.paymentEventsTopic);
     });
   });
 
@@ -439,7 +439,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
 
       // 1. Initial transient error sends to DLQ
       const dlqResult = await routeToDlq({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         offset: '999',
         error: new Error('Temporary connection timeout'),
@@ -468,7 +468,7 @@ describe('Step 7: Event Replay Mechanism Tests', () => {
       };
 
       const processResult = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: {
           offset: '1000',

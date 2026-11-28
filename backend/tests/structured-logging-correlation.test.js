@@ -43,6 +43,7 @@ import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
 import { stopRecoveryConsumer } from '../kafka/consumers/recovery.consumer.js';
 import { stopOutcomeConsumer } from '../kafka/consumers/outcome.consumer.js';
+import { config } from '../services/config/index.js';
 
 describe('Phase 6 - Step 1: Structured Logging & End-to-End Correlation IDs', () => {
   let app;
@@ -376,7 +377,7 @@ describe('Phase 6 - Step 1: Structured Logging & End-to-End Correlation IDs', ()
 
       indexDlqEventInMemory({
         eventId: originalDlqEventId,
-        originalTopic: 'payment-events',
+        originalTopic: config.kafka.paymentEventsTopic,
         originalEventId,
         originalPayload: {
           eventId: originalEventId,

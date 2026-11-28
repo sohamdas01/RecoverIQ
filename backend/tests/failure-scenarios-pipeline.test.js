@@ -61,7 +61,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: {
           offset: '10',
@@ -168,13 +168,13 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       // Run two identical event messages concurrently
       const [res1, res2] = await Promise.all([
         processPaymentMessage({
-          topic: 'payment-events',
+          topic: config.kafka.paymentEventsTopic,
           partition: 0,
           message: { offset: '101', value: Buffer.from(JSON.stringify(eventPayload)) },
           consumer: mockConsumer,
         }),
         processPaymentMessage({
-          topic: 'payment-events',
+          topic: config.kafka.paymentEventsTopic,
           partition: 0,
           message: { offset: '102', value: Buffer.from(JSON.stringify(eventPayload)) },
           consumer: mockConsumer,
@@ -247,7 +247,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
 
       // First run
       const res1 = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 0,
         message: { offset: '201', value: Buffer.from(JSON.stringify(outcomePayload)) },
         consumer: mockConsumer,
@@ -255,7 +255,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
 
       // Second run (duplicate)
       const res2 = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 0,
         message: { offset: '202', value: Buffer.from(JSON.stringify(outcomePayload)) },
         consumer: mockConsumer,
@@ -376,7 +376,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: { offset: '300', value: Buffer.from(JSON.stringify(phantomEvent)) },
         consumer: mockConsumer,
@@ -437,7 +437,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: { offset: '401', value: Buffer.from(JSON.stringify(eventPayload)) },
       });
@@ -491,7 +491,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: { offset: '402', value: Buffer.from(JSON.stringify(eventPayload)) },
       });
@@ -554,7 +554,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: { offset: '403', value: Buffer.from(JSON.stringify(eventPayload)) },
       });
@@ -614,7 +614,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
 
       // 1. Send to DLQ
       const dlqResult = await routeToDlq({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         offset: '501',
         error: new Error('Initial network timeout'),
@@ -637,7 +637,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       // 3. Process a replayed message through consumer
       const testReplayEventId = crypto.randomUUID();
       const processResult = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: {
           offset: '502',
@@ -723,7 +723,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       };
 
       const result = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 0,
         message: { offset: '601', value: Buffer.from(JSON.stringify(outcomePayload)) },
       });

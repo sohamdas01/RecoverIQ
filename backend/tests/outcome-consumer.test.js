@@ -7,6 +7,7 @@ import {
   stopOutcomeConsumer,
 } from '../kafka/consumers/outcome.consumer.js';
 import { publishOutcomeEvent } from '../kafka/producer.js';
+import { groupAtTopicEnd } from './helpers/kafka-fixtures.js';
 import {
   EVENT_TYPES,
   OUTCOME_TYPES,
@@ -351,9 +352,10 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
     });
 
     // 2. Start dedicated Outcome Worker Consumer
+    // The worker starts at the topic's current end: it must never re-apply older (real) outcomes.
     const outcomeWorker = await startOutcomeConsumer({
-      groupId: `test-outcome-worker-${Date.now()}`,
-      fromBeginning: true,
+      groupId: await groupAtTopicEnd(`test-outcome-worker-${Date.now()}`, config.kafka.recoveryOutcomesTopic),
+      fromBeginning: false,
     });
     assert.ok(outcomeWorker, 'Outcome consumer should be running');
 

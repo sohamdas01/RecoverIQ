@@ -9,7 +9,9 @@ import {
 import { db } from '../../db/index.js';
 import { transactions, decisions, actions, messages } from '../../../drizzle/schema.js';
 import { eq } from 'drizzle-orm';
-import { checkIdempotency } from '../../redis/redis.client.js';
+import { supersedeStaleReviews, TERMINAL_TRANSACTION_STATUSES } from '../../db/queries/decisions.queries.js';
+import { hasIdempotencyMarker, setIdempotencyMarker } from '../../redis/redis.client.js';
+import { CONSUMERS, getProcessedEvent, markDeadLettered, recordCompletedInTransaction } from '../../db/queries/processed-events.queries.js';
 import {
   isTransientError,
   classifyError,
@@ -38,11 +40,40 @@ function getHeaderStr(headers, key) {
 }
 
 /**
+ * Lifecycle invariants for an outcome event, applied to the CURRENT (row-locked) state:
+ * - 'recovered' is final. A late, duplicate or out-of-order outcome from any case (failed, blocked,
+ *   escalated, pending review...) never moves a recovered payment back to unpaid.
+ * - 'abandoned' can only move on to 'recovered' (the customer paid after all).
+ * - A case closed as 'superseded' stays closed.
+ * - A late pending-review outcome never re-opens a case that has already been decided (executed,
+ *   blocked, rejected, modified): putting it back in the review queue could lead to a second charge.
+ * Everything else is applied as requested (existing behaviour for open payments).
+ */
+export function settleOutcomeStatuses({
+  currentTransactionStatus,
+  currentDecisionStatus,
+  requestedTransactionStatus,
+  requestedDecisionStatus,
+  isPendingReview = false,
+}) {
+  let transactionStatus = requestedTransactionStatus;
+  if (currentTransactionStatus === 'recovered') transactionStatus = 'recovered';
+  else if (currentTransactionStatus === 'abandoned' && requestedTransactionStatus !== 'recovered') transactionStatus = 'abandoned';
+
+  let decisionStatus = requestedDecisionStatus;
+  if (currentDecisionStatus === 'superseded') decisionStatus = 'superseded';
+  else if (isPendingReview && currentDecisionStatus !== 'pending_review') decisionStatus = currentDecisionStatus;
+
+  return { transactionStatus, decisionStatus };
+}
+
+/**
  * Process and atomically reconcile a recovery outcome event with PostgreSQL
  */
-export async function processOutcomeMessage({ topic, partition, message, consumer, retryConfig = {} }) {
+export async function processOutcomeMessage({ topic, partition, message, consumer, retryConfig = {}, consumerGroup = null, hooks = {} }) {
   const startTime = Date.now();
   let rawPayload = null;
+  let ledgerEventId = null; // a valid event identity, recorded as dead-lettered if processing fails
   const headerRequestId = sanitizeCorrelationId(getHeaderStr(message.headers, 'requestId') || getHeaderStr(message.headers, 'x-request-id'));
   const headerCorrelationId = sanitizeCorrelationId(getHeaderStr(message.headers, 'correlationId') || getHeaderStr(message.headers, 'x-correlation-id')) || headerRequestId;
   const headerOriginalEventId = getHeaderStr(message.headers, 'originalEventId');
@@ -163,14 +194,18 @@ export async function processOutcomeMessage({ topic, partition, message, consume
 
     const event = validation.data;
 
-    // 3. eventId-Level Idempotency Check (prevent duplicate outcome processing)
+    // 3. eventId-Level Idempotency. The authoritative check is the processed_events row written INSIDE
+    //    the reconciliation transaction (step 6). Here: the Redis marker (written only after a durable
+    //    commit) and a read of the ledger skip known duplicates early. Expired Redis keys fall through.
     const idempotencyKey = `idempotency:outcome_processed:${event.eventId}`;
-    const isFirstProcessing = await checkIdempotency(idempotencyKey, 86400);
-    if (!isFirstProcessing) {
+    ledgerEventId = event.eventId;
+    const skipDuplicate = async (reason, source, ledgerStatus) => {
       consumerLogger.warn('Duplicate outcome detected, skipping redundant DB reconciliation', {
         eventId: event.eventId,
         caseId: event.caseId,
         transactionId: event.transactionId,
+        reason,
+        source,
       });
       if (consumer) {
         await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
@@ -178,11 +213,23 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       return {
         success: true,
         skipped: true,
-        reason: 'duplicate_event_id',
+        reason,
+        source,
+        ledgerStatus,
         eventId: event.eventId,
         caseId: event.caseId,
         transactionId: event.transactionId,
       };
+    };
+    if (await hasIdempotencyMarker(idempotencyKey)) {
+      ledgerEventId = null;
+      return skipDuplicate('duplicate_event_id', 'redis', 'completed');
+    }
+    const known = await getProcessedEvent(CONSUMERS.OUTCOME_RECONCILER, event.eventId);
+    if (known && (known.status === 'completed' || known.status === 'dead_lettered')) {
+      ledgerEventId = null;
+      if (known.status === 'completed') await setIdempotencyMarker(idempotencyKey, 86400);
+      return skipDuplicate(known.status === 'completed' ? 'duplicate_event_id' : 'dead_lettered', 'database', known.status);
     }
 
     // 4. Bounded Recheck for Authoritative State in PostgreSQL (Correction 1: Account for potential race condition)
@@ -247,6 +294,13 @@ export async function processOutcomeMessage({ topic, partition, message, consume
           transactionId: event.transactionId,
           customerId: event.customerId,
         });
+        await markDeadLettered({
+          consumer: CONSUMERS.OUTCOME_RECONCILER,
+          eventId: event.eventId,
+          transactionId: event.transactionId,
+          result: { dlqEventId: dlqResult.eventId, failureType: 'database_error' },
+        });
+        ledgerEventId = null;
 
         if (consumer) {
           await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
@@ -327,11 +381,12 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       eventTaken = 'recovery_attempt_failed';
     }
 
-    const newState = {
-      transactionStatus: newTransactionStatus,
-      decisionStatus: newDecisionStatus,
-      actionStatus,
-    };
+    // What the event asks for. The lifecycle invariants (settleOutcomeStatuses) are applied below,
+    // inside the write transaction, against the row-locked current state.
+    const requestedTransactionStatus = newTransactionStatus;
+    const requestedDecisionStatus = newDecisionStatus;
+    let newState = null;
+    let duplicateInTransaction = false;
 
     // 6. Atomic Database Transaction with Transient Retry Wrapper & Tracing
     await withSpan('reconciliation.db', {
@@ -343,15 +398,58 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       await executeWithRetry(
         async (attempt) => {
           await db.transaction(async (tx) => {
+            // 6-00. Durable idempotency, atomic with the business writes below: the ledger row commits
+            // if and only if they do. A concurrent duplicate blocks on the primary key until this
+            // transaction ends, then finds the row and writes nothing.
+            const firstApplication = await recordCompletedInTransaction({
+              consumer: CONSUMERS.OUTCOME_RECONCILER,
+              eventId: event.eventId,
+              topic,
+              partition,
+              offset: message.offset,
+              consumerGroup,
+              transactionId: event.transactionId,
+              merchantId: currentTx.merchantId,
+              originalEventId: rawPayload?.isReplay ? (rawPayload.originalEventId || null) : null,
+              replayedFromDlqId: rawPayload?.isReplay ? (rawPayload.replayedFromDlqId || null) : null,
+              result: { caseId: event.caseId, eventType: event.eventType, outcome: event.outcome },
+            }, tx);
+            if (!firstApplication) {
+              duplicateInTransaction = true;
+              return;
+            }
+            duplicateInTransaction = false;
+
+            // 6-0. Re-read the payment and the case under row locks. The snapshot above was taken
+            // outside this transaction; another writer (the attempt_recovery tool, a Razorpay webhook,
+            // a concurrent outcome) may have settled the payment since. Deciding against the locked
+            // row closes that read-then-write window: a recovered payment can never be overwritten.
+            const [lockedTx] = await tx.select().from(transactions).where(eq(transactions.id, event.transactionId)).for('update');
+            const [lockedDecision] = await tx.select().from(decisions).where(eq(decisions.id, event.caseId)).for('update');
+            const baseTx = lockedTx || currentTx;
+            const baseDecision = lockedDecision || currentDecision;
+            const settled = settleOutcomeStatuses({
+              currentTransactionStatus: baseTx.status,
+              currentDecisionStatus: baseDecision.status,
+              requestedTransactionStatus,
+              requestedDecisionStatus,
+              isPendingReview,
+            });
+            newTransactionStatus = settled.transactionStatus;
+            newDecisionStatus = settled.decisionStatus;
+            previousState.transactionStatus = baseTx.status;
+            previousState.decisionStatus = baseDecision.status;
+            newState = { transactionStatus: newTransactionStatus, decisionStatus: newDecisionStatus, actionStatus };
+
             // 6a. Update Transaction Record
             await tx
               .update(transactions)
               .set({
                 status: newTransactionStatus,
                 metadata: {
-                  ...(currentTx.metadata || {}),
+                  ...(baseTx.metadata || {}),
                   ...(event.details || {}),
-                  recoveredAmount: isRecovered ? (event.recoveredAmount || parseFloat(currentTx.amount)) : (currentTx.metadata?.recoveredAmount || 0),
+                  recoveredAmount: isRecovered ? (event.recoveredAmount || parseFloat(baseTx.amount)) : (baseTx.metadata?.recoveredAmount || 0),
                   lastOutcomeEventId: event.eventId,
                   lastOutcomeType: event.eventType,
                   lastReconciledAt: new Date().toISOString(),
@@ -369,6 +467,19 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               finalAction: event.toolName || currentDecision.finalAction || currentDecision.recommendedAction,
             })
             .where(eq(decisions.id, event.caseId));
+
+          // 6b-2. Once the payment is settled, any case still waiting for
+          // review on the same transaction can never run (the review service
+          // refuses terminal transactions). Close it, atomically with this
+          // reconciliation, so it leaves the review queue instead of sitting
+          // there stuck. Audited; nothing is deleted.
+          if (TERMINAL_TRANSACTION_STATUSES.includes(newTransactionStatus)) {
+            await supersedeStaleReviews(event.transactionId, {
+              supersededBy: event.caseId,
+              reason: `Payment already ${newTransactionStatus} through another case (outcome ${event.eventType}).`,
+              executor: tx,
+            });
+          }
 
           // 6c. Reconcile / Insert Action Record
           if (currentAction) {
@@ -410,15 +521,26 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               eventTaken,
               channel: event.toolName === 'send_recovery_message' ? 'email' : 'system_reconciliation',
               details: {
+                caseId: event.caseId,
                 outcomeEventId: event.eventId,
                 eventType: event.eventType,
                 outcome: event.outcome,
                 toolName: event.toolName,
                 recoveredAmount: event.recoveredAmount || 0,
                 reconciledAt: new Date().toISOString(),
+                // What the outcome asked for vs. what the lifecycle rules allowed (e.g. a late
+                // failure on an already-recovered payment leaves it recovered).
+                transactionStatusBefore: previousState.transactionStatus,
+                transactionStatusAfter: newTransactionStatus,
+                ...(requestedTransactionStatus !== newTransactionStatus || requestedDecisionStatus !== newDecisionStatus
+                  ? { statusChangeRefused: { requestedTransactionStatus, requestedDecisionStatus, reason: 'settled_lifecycle_state' } }
+                  : {}),
                 details: event.details || {},
               },
             });
+
+          // Test seam: lets tests fail the transaction after every write, before COMMIT.
+          if (hooks.beforeCommit) await hooks.beforeCommit();
         });
       },
       {
@@ -430,6 +552,15 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       }
     );
     });
+
+    if (duplicateInTransaction) {
+      ledgerEventId = null;
+      await setIdempotencyMarker(idempotencyKey, 86400);
+      return skipDuplicate('duplicate_event_id', 'database_transaction', 'completed');
+    }
+    ledgerEventId = null;
+    // Fast path for later duplicates; written only now that the ledger row is committed.
+    await setIdempotencyMarker(idempotencyKey, 86400);
 
     // 7. Safe Manual Offset Commit (Only committed after successful atomic DB transaction)
     if (consumer) {
@@ -495,6 +626,17 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       customerId: rawPayload?.customerId,
     });
 
+    // The reconciliation rolled back and the event is in the DLQ: record that durably before the
+    // offset commit, so only an operator replay (a new, audited event) re-applies it.
+    if (ledgerEventId) {
+      await markDeadLettered({
+        consumer: CONSUMERS.OUTCOME_RECONCILER,
+        eventId: ledgerEventId,
+        transactionId,
+        result: { dlqEventId: dlqResult.eventId, failureType, error: String(error.message || '').slice(0, 500) },
+      }).catch((ledgerErr) => consumerLogger.error('Could not record dead-lettered outcome', { eventId: ledgerEventId, error: ledgerErr.message }));
+    }
+
     if (consumer) {
       await consumer.commitOffsets([
         { topic, partition, offset: (Number(message.offset) + 1).toString() },
@@ -524,17 +666,19 @@ export async function startOutcomeConsumer(options = {}) {
   }
 
   const groupId = options.groupId || config.kafka.outcomeWorkerGroup;
-  const fromBeginning = options.fromBeginning !== undefined ? options.fromBeginning : true;
+  const topic = options.topic || config.kafka.recoveryOutcomesTopic;
+  // Bootstrap position for a group with no committed offsets only (see config.kafka.initialOffset).
+  const fromBeginning = options.fromBeginning !== undefined ? options.fromBeginning : config.kafka.initialOffset === 'earliest';
 
   const consumer = createConsumer({ groupId });
 
   await consumer.connect();
   await consumer.subscribe({
-    topic: config.kafka.recoveryOutcomesTopic,
+    topic,
     fromBeginning,
   });
 
-  console.log(`[Outcome Consumer] ${groupId} subscribed to topic: ${config.kafka.recoveryOutcomesTopic}`);
+  console.log(`[Outcome Consumer] ${groupId} subscribed to topic: ${topic} (initial offset for a new group: ${fromBeginning ? 'earliest' : 'latest'}; duplicates deduplicated by processed_events)`);
 
   if (!options.groupId) {
     outcomeConsumerInstance = consumer;
@@ -550,6 +694,7 @@ export async function startOutcomeConsumer(options = {}) {
           partition,
           message,
           consumer,
+          consumerGroup: groupId,
           retryConfig: options.retryConfig || {},
         });
       } catch (err) {

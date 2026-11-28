@@ -7,10 +7,17 @@ import {
   deserializeEvent,
   validatePaymentEvent,
 } from '../schemas/events.schema.js';
-import { publishOutcomeEvent } from '../producer.js';
-import { getTransactionById, getCustomerStats } from '../../db/queries/transactions.queries.js';
-import { RecoveryOrchestrator } from '../../services/recovery/index.js';
-import { checkIdempotency } from '../../redis/redis.client.js';
+import { getTransactionById } from '../../db/queries/transactions.queries.js';
+import { PipelineEventAlreadyHasCaseError } from '../../services/recovery/recovery.orchestrator.js';
+import { hasIdempotencyMarker, setIdempotencyMarker } from '../../redis/redis.client.js';
+import {
+  CONSUMERS,
+  claimEvent,
+  findPriorPipelineRun,
+  markDeadLettered,
+  releaseClaim,
+} from '../../db/queries/processed-events.queries.js';
+import { RESOLUTIONS, recordLeaseRecoveryAudit, runPipelineEvent } from './recovery-pipeline.runner.js';
 import {
   isTransientError,
   classifyError,
@@ -41,9 +48,19 @@ function getHeaderStr(headers, key) {
 /**
  * Process a single payment failure event from payment-events topic
  */
-export async function processPaymentMessage({ topic, partition, message, consumer, retryConfig = {} }) {
+/**
+ * @param {Object} [params.hooks] / [params.deps] / [params.orchestratorOptions] test seams passed to the
+ *   pipeline runner (crash simulation, fake publisher, fixed agent proposals).
+ */
+export async function processPaymentMessage({
+  topic, partition, message, consumer, retryConfig = {}, consumerGroup = null,
+  hooks = null, deps = null, orchestratorOptions = null,
+}) {
   const startTime = Date.now();
   let rawPayload = null;
+  let claimedEventId = null; // set once this worker holds the durable claim on the event
+  let claimAttempt = null; // claim number held (fences releaseClaim)
+  let runCtx = null;
   const headerRequestId = sanitizeCorrelationId(getHeaderStr(message.headers, 'requestId') || getHeaderStr(message.headers, 'x-request-id'));
   const headerCorrelationId = sanitizeCorrelationId(getHeaderStr(message.headers, 'correlationId') || getHeaderStr(message.headers, 'x-correlation-id')) || headerRequestId;
   const headerOriginalEventId = getHeaderStr(message.headers, 'originalEventId');
@@ -164,24 +181,74 @@ export async function processPaymentMessage({ topic, partition, message, consume
 
     const event = validation.data;
 
-    // 3. Event-Level Idempotency Check (primarily on eventId)
+    // 3. Event-Level Idempotency. PostgreSQL (processed_events) is the source of truth; the Redis
+    //    marker is only a fast path written after durable completion, so an expired key can never
+    //    cause a second run. The claim is exclusive: concurrent deliveries cannot both win it.
+    //    A delivery may take over an EXPIRED claim (crashed worker) only after the backoff and while
+    //    attempts remain; the takeover resumes the earlier run instead of repeating it (runner).
     const idempotencyKey = `idempotency:recovery_processed:${event.eventId}`;
-    const isFirstProcessing = await checkIdempotency(idempotencyKey, 86400);
-    if (!isFirstProcessing) {
-      consumerLogger.warn('Duplicate event detected, skipping redundant recovery execution', {
-        eventId: event.eventId,
-        transactionId: event.transactionId,
-      });
+    const commit = async () => {
       if (consumer) {
         await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
       }
+    };
+    const skip = async (reason, source, row = null) => {
+      consumerLogger.warn('Duplicate event detected, skipping redundant recovery execution', {
+        eventId: event.eventId,
+        transactionId: event.transactionId,
+        reason,
+        source,
+        ledgerStatus: row?.status,
+      });
+      await commit();
       return {
         success: true,
         skipped: true,
-        reason: 'duplicate_event_id',
+        reason,
+        source,
+        ledgerStatus: row?.status,
         eventId: event.eventId,
         transactionId: event.transactionId,
       };
+    };
+    if (await hasIdempotencyMarker(idempotencyKey)) return skip('duplicate_event_id', 'redis');
+
+    const leaseRecovery = config.kafka.leaseRecovery;
+    const claim = await claimEvent({
+      consumer: CONSUMERS.RECOVERY_PIPELINE,
+      eventId: event.eventId,
+      topic,
+      partition,
+      offset: message.offset,
+      consumerGroup,
+      transactionId: event.transactionId,
+      // Replay lineage comes from the raw payload (the payment schema strips unknown keys).
+      originalEventId: rawPayload?.isReplay ? (rawPayload.originalEventId || null) : null,
+      replayedFromDlqId: rawPayload?.isReplay ? (rawPayload.replayedFromDlqId || null) : null,
+      leaseSeconds: config.kafka.claimLeaseSeconds,
+      payload: event, // lets the lease sweeper resume or dead-letter the event if this worker dies
+      claimedBy: consumerGroup ? `consumer:${consumerGroup}` : 'consumer',
+      reclaimBackoffSeconds: leaseRecovery.backoffBaseSeconds,
+      reclaimBackoffMaxSeconds: leaseRecovery.backoffMaxSeconds,
+      maxAttempts: config.kafka.maxEventAttempts,
+    });
+    if (!claim.claimed) {
+      const status = claim.row?.status;
+      if (status === 'completed') await setIdempotencyMarker(idempotencyKey, 86400);
+      const reason = status === 'completed' ? 'duplicate_event_id'
+        : status === 'dead_lettered' ? 'dead_lettered'
+        : status === 'reconciliation_required' ? 'reconciliation_required'
+        : 'in_progress';
+      return skip(reason, 'database', claim.row);
+    }
+    claimedEventId = event.eventId;
+    claimAttempt = claim.row.attempts;
+    if (claim.reclaimed) {
+      metrics.recordLeaseExpired(CONSUMERS.RECOVERY_PIPELINE, 'redelivery');
+      consumerLogger.warn('Reclaimed an expired processing claim (previous worker did not finish); resuming safely', {
+        eventId: event.eventId,
+        attempts: claim.row.attempts,
+      });
     }
 
     // 4. Bounded Recheck for Authoritative State in PostgreSQL
@@ -227,10 +294,15 @@ export async function processPaymentMessage({ topic, partition, message, consume
           transactionId: event.transactionId,
           customerId: event.customerId,
         });
+        // Durable record before the offset commit: only an operator DLQ replay re-runs it.
+        await markDeadLettered({
+          consumer: CONSUMERS.RECOVERY_PIPELINE,
+          eventId: event.eventId,
+          result: { dlqEventId: dlqResult.eventId, failureType: 'database_error' },
+        });
+        claimedEventId = null;
 
-        if (consumer) {
-          await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
-        }
+        await commit();
 
         return {
           success: false,
@@ -245,22 +317,26 @@ export async function processPaymentMessage({ topic, partition, message, consume
 
     const { transaction, customer } = txData;
 
-    // 5. Execute Recovery Pipeline via RecoveryOrchestrator with Transient Error Retries
-    const pipelineResult = await executeWithRetry(
-      async (attempt) => {
-        const customerStats = await getCustomerStats(customer.id);
-
-        const orchestration = await RecoveryOrchestrator.orchestrateRecovery({
-          transaction,
-          customer,
-          customerStats,
-          originalEventId: event.eventId,
-        });
-
-        // Publish Outcome Event to recovery-outcomes topic
-        await publishOutcomeEvent(orchestration.outcomePayload);
-
-        return orchestration;
+    // 5. Run (or, after a crashed earlier claim, resume) the pipeline with transient-error retries.
+    //    Each retry re-reads what is already durable (case, checkpointed outcome), so a retry can
+    //    never create a second case or repeat a payment attempt; publishing uses a stable eventId.
+    runCtx = {
+      event,
+      freshClaim: !claim.reclaimed,
+      transaction,
+      customer,
+      source: claim.reclaimed ? 'redelivery' : 'consumer',
+      hooks,
+      deps,
+      orchestratorOptions,
+    };
+    const run = await executeWithRetry(
+      async () => {
+        try {
+          return await runPipelineEvent(runCtx);
+        } finally {
+          runCtx.freshClaim = false; // a retry must look for what the failed try left behind
+        }
       },
       {
         maxRetries: retryConfig.maxRetries !== undefined ? retryConfig.maxRetries : (config.retry?.maxRetries || 3),
@@ -268,15 +344,48 @@ export async function processPaymentMessage({ topic, partition, message, consume
         maxDelayMs: retryConfig.maxDelayMs !== undefined ? retryConfig.maxDelayMs : (config.retry?.maxDelayMs || 2000),
         backoffMultiplier: retryConfig.backoffMultiplier !== undefined ? retryConfig.backoffMultiplier : (config.retry?.backoffMultiplier || 2),
         jitter: retryConfig.jitter !== false,
+        shouldRetry: (err) => !(err instanceof PipelineEventAlreadyHasCaseError) && isTransientError(err),
       }
     );
+    claimedEventId = null;
 
-    // 6. Commit Kafka Offset (Safe manual commit after complete processing)
-    if (consumer) {
-      await consumer.commitOffsets([
-        { topic, partition, offset: (Number(message.offset) + 1).toString() },
-      ]);
+    // 6. The runner recorded completion durably FIRST; then the fast-path marker, then the offset.
+    if (run.completed) await setIdempotencyMarker(idempotencyKey, 86400);
+    await commit();
+    if (claim.reclaimed) {
+      metrics.recordLeaseRecovery(CONSUMERS.RECOVERY_PIPELINE, 'redelivery', run.resolution);
+      await recordLeaseRecoveryAudit({ event, source: 'redelivery', attempt: claimAttempt, run });
     }
+
+    if (run.resolution !== RESOLUTIONS.PROCESSED) {
+      const durationMs = Date.now() - startTime;
+      metrics.recordKafkaProcessed(topic, run.resolution === RESOLUTIONS.RECONCILIATION_REQUIRED ? 'failed' : 'success', durationMs / 1000);
+      consumerLogger.info('RECOVERY_RESUMED', {
+        event: 'RECOVERY_RESUMED',
+        eventId: event.eventId,
+        transactionId: event.transactionId,
+        resolution: run.resolution,
+        caseId: run.decisionId || null,
+        durationMs,
+      });
+      const ownedElsewhere = run.resolution === RESOLUTIONS.CONCURRENT_OWNER || run.resolution === RESOLUTIONS.NOT_OWNED;
+      return {
+        success: run.resolution !== RESOLUTIONS.RECONCILIATION_REQUIRED,
+        resumed: !ownedElsewhere,
+        skipped: ownedElsewhere,
+        ...(ownedElsewhere ? { reason: 'in_progress' } : {}),
+        resolution: run.resolution,
+        reconciliationRequired: run.resolution === RESOLUTIONS.RECONCILIATION_REQUIRED,
+        eventId: event.eventId,
+        transactionId: event.transactionId,
+        decisionId: run.decisionId || null,
+        outcomeEventId: run.outcomePayload?.eventId || null,
+        outcome: run.outcomePayload?.outcome || null,
+        durationMs,
+      };
+    }
+
+    const pipelineResult = run.orchestration;
 
     // 7. Structured Observability Log
     const durationMs = Date.now() - startTime;
@@ -313,9 +422,46 @@ export async function processPaymentMessage({ topic, partition, message, consume
       durationMs,
     };
   } catch (error) {
-    // 8. Unhandled or exhausted error -> Route to DLQ & Commit Offset
     const failureType = classifyError(error);
     const retryCount = error.retryCount || 0;
+
+    // 8a. The run failed AFTER its case was created: dead-lettering would let a replay run the
+    //     pipeline (and a payment attempt) again. Release the claim instead; the lease sweeper (or a
+    //     later redelivery) resumes from the case with backoff, bounded by KAFKA_EVENT_MAX_ATTEMPTS.
+    if (claimedEventId) {
+      let caseExists = runCtx ? runCtx.stage !== 'claimed' : false;
+      if (!caseExists && runCtx) {
+        caseExists = await findPriorPipelineRun(claimedEventId, null).then(Boolean).catch(() => true);
+      }
+      if (caseExists) {
+        const released = await releaseClaim({
+          consumer: CONSUMERS.RECOVERY_PIPELINE,
+          eventId: claimedEventId,
+          attempt: claimAttempt,
+          error: String(error.message || error).slice(0, 500),
+        }).catch((ledgerErr) => {
+          consumerLogger.error('Could not release claim after a failure', { eventId: claimedEventId, error: ledgerErr.message });
+          return false;
+        });
+        metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
+        consumerLogger.error('Recovery run failed after its case was created; handed to lease recovery (no DLQ, no re-run)', {
+          error: error.message,
+          failureType,
+          stage: runCtx?.stage,
+          released,
+        });
+        await commit().catch(() => {});
+        return {
+          success: false,
+          deferredToLeaseRecovery: true,
+          failureType,
+          error: error.message,
+          retryCount,
+        };
+      }
+    }
+
+    // 8b. Unhandled or exhausted error before anything durable happened -> Route to DLQ & Commit Offset
 
     metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
     metrics.recordDlqRouted(topic, failureType);
@@ -341,6 +487,16 @@ export async function processPaymentMessage({ topic, partition, message, consume
       transactionId,
       customerId,
     });
+
+    // The event is now in the DLQ: record it durably (before the offset commit) so a redelivery or
+    // an offset reset never re-runs it implicitly; an operator replay is the only way back.
+    if (claimedEventId) {
+      await markDeadLettered({
+        consumer: CONSUMERS.RECOVERY_PIPELINE,
+        eventId: claimedEventId,
+        result: { dlqEventId: dlqResult.eventId, failureType, error: String(error.message || '').slice(0, 500) },
+      }).catch((ledgerErr) => consumerLogger.error('Could not record dead-lettered event', { eventId: claimedEventId, error: ledgerErr.message }));
+    }
 
     if (consumer) {
       await consumer.commitOffsets([
@@ -371,17 +527,20 @@ export async function startRecoveryConsumer(options = {}) {
   }
 
   const groupId = options.groupId || config.kafka.recoveryWorkerGroup;
-  const fromBeginning = options.fromBeginning !== undefined ? options.fromBeginning : true;
+  const topic = options.topic || config.kafka.paymentEventsTopic;
+  // Bootstrap position for a group with no committed offsets (explicit and configurable; a group that
+  // has committed offsets always resumes from them, so nothing unprocessed is skipped).
+  const fromBeginning = options.fromBeginning !== undefined ? options.fromBeginning : config.kafka.initialOffset === 'earliest';
 
   const consumer = createConsumer({ groupId });
 
   await consumer.connect();
   await consumer.subscribe({
-    topic: config.kafka.paymentEventsTopic,
+    topic,
     fromBeginning,
   });
 
-  console.log(`[Recovery Consumer] ${groupId} subscribed to topic: ${config.kafka.paymentEventsTopic}`);
+  console.log(`[Recovery Consumer] ${groupId} subscribed to topic: ${topic} (initial offset for a new group: ${fromBeginning ? 'earliest' : 'latest'}; duplicates deduplicated by processed_events)`);
 
   if (!options.groupId) {
     recoveryConsumerInstance = consumer;
@@ -397,6 +556,7 @@ export async function startRecoveryConsumer(options = {}) {
           partition,
           message,
           consumer,
+          consumerGroup: groupId,
           retryConfig: options.retryConfig || {},
         });
       } catch (err) {

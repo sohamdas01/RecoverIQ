@@ -194,7 +194,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: {
           offset: '42',
@@ -230,7 +230,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 1,
         message: {
           offset: '88',
@@ -273,7 +273,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 2,
         message: {
           offset: '105',
@@ -344,7 +344,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processPaymentMessage({
-        topic: 'payment-events',
+        topic: config.kafka.paymentEventsTopic,
         partition: 0,
         message: {
           offset: '200',
@@ -372,7 +372,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 0,
         message: {
           offset: '500',
@@ -413,7 +413,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 1,
         message: {
           offset: '600',
@@ -491,7 +491,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
       };
 
       const result = await processOutcomeMessage({
-        topic: 'recovery-outcomes',
+        topic: config.kafka.recoveryOutcomesTopic,
         partition: 0,
         message: {
           offset: '700',
