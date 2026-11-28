@@ -7,13 +7,16 @@ import { approveCase, rejectCase } from '@/lib/api';
 import { useAuth } from '@/components/AuthProvider';
 import { actionLabel, formatMoney, isAwaitingReview, reasonLabel, relativeTime, shortId, toScore } from '@/lib/format';
 
-export default function PendingReviewQueue({ cases = [], loading = false, onActionComplete = null, limit = 5 }) {
+// `cases` is a page of the review queue; `total` is the full queue size from the backend (same
+// rule: pending AND payment not settled), so the badge agrees with the dashboard totals.
+export default function PendingReviewQueue({ cases = [], total = null, loading = false, onActionComplete = null, limit = 5 }) {
   const [processingId, setProcessingId] = useState(null);
   const [feedback, setFeedback] = useState(null);
   const { canReview } = useAuth();
 
-  const pendingCases = cases.filter((item) => isAwaitingReview(item.decision));
+  const pendingCases = cases.filter((item) => isAwaitingReview(item.decision, item.transaction));
   const visible = pendingCases.slice(0, limit);
+  const queueSize = total ?? pendingCases.length;
 
   const run = async (caseId, fn, successMessage) => {
     setProcessingId(caseId);
@@ -33,15 +36,26 @@ export default function PendingReviewQueue({ cases = [], loading = false, onActi
     }
   };
 
-  const handleApprove = (caseId) => {
-    if (!confirm(`Approve recovery case ${shortId(caseId)}? The proposed action runs immediately.`)) return;
-    run(caseId, () => approveCase(caseId, 'Approved from the overview review queue'), `Case ${shortId(caseId)} approved and dispatched.`);
+  // Approve and reject are confirmed inline on the row, not with browser dialogs.
+  const [confirming, setConfirming] = useState(null); // { id, kind: 'approve' | 'reject' }
+  const [reason, setReason] = useState('');
+
+  const startConfirm = (id, kind) => {
+    setFeedback(null);
+    setReason('');
+    setConfirming({ id, kind });
   };
 
-  const handleReject = (caseId) => {
-    const reason = prompt(`Why are you rejecting case ${shortId(caseId)}?`, 'Rejected by merchant reviewer');
-    if (reason === null) return;
-    run(caseId, () => rejectCase(caseId, reason || 'Rejected by merchant'), `Case ${shortId(caseId)} rejected. No action will be taken.`);
+  const submitConfirm = (e) => {
+    e.preventDefault();
+    if (!confirming) return;
+    const { id, kind } = confirming;
+    setConfirming(null);
+    if (kind === 'approve') {
+      run(id, () => approveCase(id, reason.trim() || 'Approved from the overview review queue'), `Case ${shortId(id)} approved and dispatched.`);
+    } else {
+      run(id, () => rejectCase(id, reason.trim() || 'Rejected by merchant reviewer'), `Case ${shortId(id)} rejected. No action will be taken.`);
+    }
   };
 
   return (
@@ -50,15 +64,15 @@ export default function PendingReviewQueue({ cases = [], loading = false, onActi
         <div>
           <h2 className="flex items-center gap-3 font-display text-2xl tracking-tight text-paper">
             Needs your review
-            {pendingCases.length > 0 && (
+            {queueSize > 0 && (
               <span className="rounded-full bg-hold px-2 py-0.5 font-sans text-xs font-semibold tabular-nums text-ink">
-                {pendingCases.length}
+                {queueSize.toLocaleString('en-IN')}
               </span>
             )}
           </h2>
           <p className="mt-1 text-xs text-muted">High-value or sensitive cases the policy engine held for a person to decide.</p>
         </div>
-        {pendingCases.length > limit && (
+        {queueSize > visible.length && (
           <Link href="/dashboard/cases?view=review" className="shrink-0 text-xs font-medium text-signal hover:text-paper">
             View all
           </Link>
@@ -101,6 +115,57 @@ export default function PendingReviewQueue({ cases = [], loading = false, onActi
             const dec = item.decision || {};
             const txn = item.transaction || {};
             const busy = processingId === dec.id;
+            const confirmKind = confirming?.id === dec.id ? confirming.kind : null;
+            if (confirmKind) {
+              const approving = confirmKind === 'approve';
+              return (
+                <li key={dec.id} className={`px-6 py-4 ${approving ? 'bg-signal/[0.05]' : 'bg-stop/[0.05]'}`}>
+                  <form onSubmit={submitConfirm} className="space-y-3">
+                    <p className="text-sm text-paper">
+                      {approving ? (
+                        <>
+                          Approve <span className="text-signal">{actionLabel(dec.recommendedAction).toLowerCase()}</span> for{' '}
+                          {formatMoney(txn.amount, txn.currency)} from {item.customer?.name || 'this customer'}? It runs right away.
+                        </>
+                      ) : (
+                        <>
+                          Reject the case for {formatMoney(txn.amount, txn.currency)} from {item.customer?.name || 'this customer'}? Nothing will
+                          be sent or retried.
+                        </>
+                      )}
+                    </p>
+                    <label className="block">
+                      <span className="sr-only">{approving ? 'Note (optional)' : 'Reason for rejecting'}</span>
+                      <input
+                        autoFocus
+                        value={reason}
+                        onChange={(e) => setReason(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Escape' && setConfirming(null)}
+                        placeholder={approving ? 'Add a note (optional)' : 'Why are you rejecting it? (optional)'}
+                        className="w-full rounded-lg border border-line bg-ink px-3 py-2 text-sm text-paper placeholder:text-muted/70 focus-visible:border-signal focus-visible:outline-none"
+                      />
+                    </label>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirming(null)}
+                        className="rounded-full border border-line px-3 py-1.5 text-xs font-medium text-paper/85 hover:border-paper/60"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                          approving ? 'bg-signal text-ink hover:bg-paper' : 'bg-stop text-ink hover:bg-paper'
+                        }`}
+                      >
+                        {approving ? 'Approve and run' : 'Reject case'}
+                      </button>
+                    </div>
+                  </form>
+                </li>
+              );
+            }
             return (
               <li key={dec.id} className="group relative flex flex-col gap-3 px-6 py-4 transition-colors hover:bg-paper/[0.02] sm:flex-row sm:items-center">
                 <div className="min-w-0 flex-1">
@@ -125,7 +190,7 @@ export default function PendingReviewQueue({ cases = [], loading = false, onActi
                   <div className="relative flex shrink-0 items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleReject(dec.id)}
+                      onClick={() => startConfirm(dec.id, 'reject')}
                       disabled={busy}
                       className="rounded-full border border-line px-3 py-1.5 text-xs font-medium text-paper/85 transition-colors hover:border-stop hover:text-stop disabled:opacity-50"
                     >
@@ -133,7 +198,7 @@ export default function PendingReviewQueue({ cases = [], loading = false, onActi
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleApprove(dec.id)}
+                      onClick={() => startConfirm(dec.id, 'approve')}
                       disabled={busy}
                       className="rounded-full bg-signal px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:bg-paper disabled:opacity-50"
                     >

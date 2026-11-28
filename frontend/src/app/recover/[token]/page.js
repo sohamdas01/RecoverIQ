@@ -1,262 +1,250 @@
 'use client';
 
-import React, { useEffect, useState, use } from 'react';
-import { getRecoveryDetails, submitRecoveryPayment } from '../../../lib/api';
+import React, { useCallback, useEffect, useRef, useState, use } from 'react';
+import { createRecoveryCheckoutOrder, getRecoveryCheckoutStatus, getRecoveryDetails, verifyRecoveryCheckout } from '@/lib/api';
+import { openRazorpayCheckout } from '@/lib/razorpay';
+import { formatMoney, reasonLabel } from '@/lib/format';
+
+// How long the page waits for Razorpay's webhook before saying "we'll confirm shortly".
+const CONFIRM_POLL_MS = 2000;
+const CONFIRM_TIMEOUT_MS = 60000;
+
+function Shell({ merchantName, children }) {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-ink px-4 py-10 text-paper">
+      <div className="w-full max-w-lg">
+        <div className="mb-4 flex items-center justify-between gap-3 px-1">
+          <p className="truncate text-sm font-medium text-paper">{merchantName || 'Secure checkout'}</p>
+          <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted">
+            <svg className="size-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16.5 10.5V7a4.5 4.5 0 10-9 0v3.5m-1 0h11a1 1 0 011 1V20a1 1 0 01-1 1h-11a1 1 0 01-1-1v-8.5a1 1 0 011-1z" />
+            </svg>
+            Secured by Razorpay
+          </span>
+        </div>
+        <div className="rounded-2xl border border-line bg-ink-raised">{children}</div>
+        <p className="mt-4 text-center text-[11px] text-muted">Payment recovery by RecoverIQ</p>
+      </div>
+    </main>
+  );
+}
+
+function StatePanel({ tone, icon, title, children }) {
+  const ring = tone === 'signal'
+    ? 'border-signal/40 bg-signal/10 text-signal'
+    : tone === 'hold'
+      ? 'border-hold/40 bg-hold/10 text-hold'
+      : 'border-stop/40 bg-stop/10 text-stop';
+  return (
+    <div className="space-y-4 p-8 text-center">
+      <div className={`mx-auto flex size-12 items-center justify-center rounded-full border text-xl font-semibold ${ring}`} aria-hidden="true">
+        {icon}
+      </div>
+      <h1 className="font-display text-3xl tracking-tight text-paper">{title}</h1>
+      {children}
+    </div>
+  );
+}
 
 export default function CustomerRecoveryPage({ params }) {
-  const unwrappedParams = use(params);
-  const { token } = unwrappedParams;
+  const { token } = use(params);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [alreadyPaid, setAlreadyPaid] = useState(false);
+  const [merchantName, setMerchantName] = useState(null);
   const [details, setDetails] = useState(null);
-  const [selectedMethod, setSelectedMethod] = useState('card');
-  const [submitting, setSubmitting] = useState(false);
-  const [completed, setCompleted] = useState(false);
-  const [receipt, setReceipt] = useState(null);
+  // 'idle' | 'opening' | 'confirming' | 'paid' | 'pending_confirmation'
+  const [phase, setPhase] = useState('idle');
+  const [payError, setPayError] = useState(null);
+  const pollRef = useRef(null);
 
   useEffect(() => {
-    async function loadDetails() {
-      try {
-        setLoading(true);
-        const res = await getRecoveryDetails(token);
+    if (!token) return undefined;
+    let cancelled = false;
+    getRecoveryDetails(token)
+      .then((res) => {
+        if (cancelled) return;
         if (res.success) {
           setDetails(res.data);
+          setMerchantName(res.data.merchantName || null);
+        } else if (res.code === 'ALREADY_PAID') {
+          setAlreadyPaid(true);
+          setMerchantName(res.merchantName || null);
         } else {
-          setError(res.message || 'Invalid or expired recovery link');
+          setError(res.message || 'This recovery link is invalid or has expired.');
         }
-      } catch (err) {
-        setError(err.message || 'Failed to retrieve invoice information');
-      } finally {
-        setLoading(false);
-      }
-    }
-    if (token) {
-      loadDetails();
-    }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err.message || 'We could not load this payment.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [token]);
 
-  const handlePay = async (e) => {
-    e?.preventDefault();
-    setSubmitting(true);
-    try {
-      const res = await submitRecoveryPayment(token, {
-        paymentMethod: selectedMethod,
-      });
-      if (res.success) {
-        setReceipt(res);
-        setCompleted(true);
-      } else {
-        alert(res.message || 'Payment processing failed');
+  useEffect(() => () => clearTimeout(pollRef.current), []);
+
+  // Waits for the backend to confirm the payment from Razorpay's verified webhook.
+  const waitForConfirmation = useCallback(() => {
+    const started = Date.now();
+    const poll = async () => {
+      try {
+        const res = await getRecoveryCheckoutStatus(token);
+        if (res.success && res.data.status === 'paid') {
+          setPhase('paid');
+          return;
+        }
+      } catch {
+        // keep polling; a transient error is not a payment failure
       }
+      if (Date.now() - started >= CONFIRM_TIMEOUT_MS) {
+        setPhase('pending_confirmation');
+        return;
+      }
+      pollRef.current = setTimeout(poll, CONFIRM_POLL_MS);
+    };
+    poll();
+  }, [token]);
+
+  const handlePay = async () => {
+    setPayError(null);
+    setPhase('opening');
+    try {
+      const orderRes = await createRecoveryCheckoutOrder(token);
+      if (!orderRes.success) {
+        if (orderRes.code === 'ALREADY_PAID') {
+          setAlreadyPaid(true);
+          return;
+        }
+        throw new Error(orderRes.message || 'Could not start the payment.');
+      }
+      const result = await openRazorpayCheckout(orderRes.data);
+      if (result.status === 'dismissed') {
+        setPhase('idle');
+        return;
+      }
+      if (result.status === 'failed') {
+        setPhase('idle');
+        setPayError(`${result.error?.description || 'The payment did not go through.'} You can try again with another method.`);
+        return;
+      }
+      // Checkout says it succeeded. Record the signed response, then wait for Razorpay's webhook:
+      // only that confirms the payment.
+      setPhase('confirming');
+      const verify = await verifyRecoveryCheckout(token, result.response);
+      if (!verify.success) {
+        setPhase('idle');
+        setPayError(verify.message || 'We could not verify this payment. If you were charged, contact the merchant.');
+        return;
+      }
+      if (verify.data.status === 'paid') setPhase('paid');
+      else waitForConfirmation();
     } catch (err) {
-      alert('Payment failed: ' + err.message);
-    } finally {
-      setSubmitting(false);
+      setPhase('idle');
+      setPayError(err.message || 'Could not start the payment.');
     }
   };
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-ink flex items-center justify-center text-paper/80">
-        <div className="text-center space-y-3">
-          <div className="w-8 h-8 border-4 border-line border-t-transparent rounded-full animate-spin mx-auto"></div>
-          <p className="text-sm font-medium">Verifying secure recovery token...</p>
+      <Shell>
+        <div className="space-y-3 p-10 text-center text-paper/80" aria-busy="true">
+          <div className="mx-auto size-8 animate-spin rounded-full border-4 border-line border-t-transparent" />
+          <p className="text-sm">Checking your secure link…</p>
         </div>
-      </div>
+      </Shell>
+    );
+  }
+
+  if (alreadyPaid) {
+    return (
+      <Shell merchantName={merchantName}>
+        <StatePanel tone="signal" icon="✓" title="Already paid">
+          <p className="text-sm text-muted">This payment has already been completed. There is nothing more to pay.</p>
+        </StatePanel>
+      </Shell>
     );
   }
 
   if (error) {
     return (
-      <div className="min-h-screen bg-ink flex items-center justify-center p-4">
-        <div className="max-w-md w-full bg-ink-raised border border-line rounded-xl p-8 text-center space-y-4">
-          <div className="w-12 h-12 bg-stop/10 border border-stop/40 text-stop rounded-full flex items-center justify-center mx-auto text-xl font-bold">
-            !
-          </div>
-          <h2 className="font-display text-3xl tracking-tight text-paper">Recovery link inactive</h2>
+      <Shell merchantName={merchantName}>
+        <StatePanel tone="stop" icon="!" title="Link no longer active">
           <p className="text-sm text-muted">{error}</p>
           <p className="text-xs text-muted">
-            For security, payment recovery links expire after 24 hours or after a single use. Please contact merchant support if you need assistance.
+            For your security, payment links work once and expire after 24 hours. Contact the merchant for a new one.
           </p>
-        </div>
-      </div>
+        </StatePanel>
+      </Shell>
     );
   }
 
-  if (completed) {
+  const amount = formatMoney(details.amount, details.currency, { decimals: 2 });
+
+  if (phase === 'paid') {
     return (
-      <div className="min-h-screen bg-ink flex items-center justify-center p-4 font-sans">
-        <div className="max-w-lg w-full bg-ink-raised border border-signal/40 rounded-xl p-8 text-center space-y-6">
-          <div className="w-16 h-16 bg-signal/10 border border-signal/40 text-signal rounded-full flex items-center justify-center mx-auto text-3xl font-bold">
-            ✓
-          </div>
-          <div>
-            <h2 className="font-display text-3xl tracking-tight text-paper">Payment received</h2>
-            <p className="text-sm text-muted mt-1">
-              Your subscription / order has been successfully reactivated.
-            </p>
-          </div>
-
-          <div className="p-4 bg-ink rounded-xl border border-line text-left space-y-2 text-xs">
-            <div className="flex justify-between text-muted">
-              <span>Transaction ID:</span>
-              <span className="font-mono text-paper">{receipt.transactionId}</span>
-            </div>
-            <div className="flex justify-between text-muted">
-              <span>Amount Paid:</span>
-              <span className="font-bold text-signal">₹{receipt.amount?.toLocaleString()} {receipt.currency}</span>
-            </div>
-            <div className="flex justify-between text-muted">
-              <span>Status:</span>
-              <span className="text-signal font-semibold uppercase">Captured / Recovered</span>
-            </div>
-          </div>
-
-          <p className="text-xs text-muted">
-            A confirmation receipt has been sent to your registered email address. This single-use recovery session is now closed.
-          </p>
-        </div>
-      </div>
+      <Shell merchantName={merchantName}>
+        <StatePanel tone="signal" icon="✓" title="Payment received">
+          <p className="text-sm text-muted">Thank you. {amount} was paid and confirmed by the bank. Your order or subscription is active again.</p>
+          <p className="text-xs text-muted">This link is now closed.</p>
+        </StatePanel>
+      </Shell>
     );
   }
+
+  if (phase === 'confirming' || phase === 'pending_confirmation') {
+    return (
+      <Shell merchantName={merchantName}>
+        <StatePanel tone="hold" icon="…" title={phase === 'confirming' ? 'Confirming your payment' : 'Payment submitted'}>
+          <p className="text-sm text-muted" role="status">
+            {phase === 'confirming'
+              ? 'Razorpay accepted your payment. We are waiting for the bank to confirm it; this usually takes a few seconds.'
+              : 'We have your payment but the bank has not confirmed it yet. There is no need to pay again; the merchant will see it as soon as it is confirmed.'}
+          </p>
+          {phase === 'confirming' && <div className="mx-auto size-6 animate-spin rounded-full border-2 border-line border-t-hold" aria-hidden="true" />}
+        </StatePanel>
+      </Shell>
+    );
+  }
+
+  const available = details.onlinePayment?.available !== false;
 
   return (
-    <div className="min-h-screen bg-ink text-paper p-4 md:p-12 font-sans flex items-center justify-center">
-      <div className="max-w-xl w-full bg-ink-raised border border-line rounded-xl p-6 md:p-8 space-y-6">
-        
-        {/* Header */}
-        <div className="border-b border-line pb-4">
-          <div className="flex justify-between items-center">
-            <span className="font-mono text-xs uppercase tracking-[0.14em] text-signal">RecoverIQ Secure Checkout</span>
-            <span className="text-xs bg-line/60 text-muted px-2.5 py-0.5 rounded-full border border-line">
-              Encrypted SSL
-            </span>
-          </div>
-          <h1 className="mt-3 font-display text-4xl leading-none tracking-tight text-paper">Complete your payment</h1>
-          <p className="text-xs text-muted mt-1">
-            Hi {details.customerName}, your previous payment could not be processed. Update your payment method below to settle this balance.
-          </p>
-        </div>
-
-        {/* Invoice Summary */}
-        <div className="p-4 bg-ink rounded-xl border border-line space-y-2 text-sm">
-          <div className="flex justify-between text-muted text-xs">
-            <span>Customer:</span>
-            <span className="text-paper font-medium">{details.customerEmail}</span>
-          </div>
-          <div className="flex justify-between text-muted text-xs">
-            <span>Failure Reason:</span>
-            <span className="text-hold font-medium">{details.failureReason}</span>
-          </div>
-          <div className="border-t border-line pt-2 flex justify-between items-center">
-            <span className="text-paper/80 font-semibold">Total Due:</span>
-            <span className="text-xl font-semibold text-signal">
-              ₹{details.amount?.toLocaleString()} {details.currency}
-            </span>
-          </div>
-        </div>
-
-        {/* Payment Options */}
-        <form onSubmit={handlePay} className="space-y-4">
-          <label className="block text-xs font-semibold text-muted uppercase tracking-wider">
-            Select Payment Method
-          </label>
-
-          <div className="grid grid-cols-3 gap-2">
-            {[
-              { id: 'card', label: 'Card' },
-              { id: 'upi', label: 'UPI' },
-              { id: 'netbanking', label: 'Net banking' },
-            ].map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => setSelectedMethod(m.id)}
-                className={`py-2.5 px-3 rounded-lg text-xs font-bold border transition ${
-                  selectedMethod === m.id
-                    ? 'border-signal bg-signal/10 text-paper'
-                    : 'border-line bg-ink text-muted hover:border-muted'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Card Mock Input Fields */}
-          {selectedMethod === 'card' && (
-            <div className="space-y-3 p-4 bg-ink rounded-xl border border-line text-xs">
-              <div>
-                <label className="block text-muted mb-1">Card Number</label>
-                <input
-                  type="text"
-                  defaultValue="4111 •••• •••• 1111"
-                  className="w-full px-3 py-2 bg-ink-raised border border-line rounded-lg text-paper focus:outline-2 focus:outline-offset-1 focus:outline-signal font-mono"
-                  required
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-muted mb-1">Expiry Date</label>
-                  <input
-                    type="text"
-                    defaultValue="12/28"
-                    className="w-full px-3 py-2 bg-ink-raised border border-line rounded-lg text-paper focus:outline-2 focus:outline-offset-1 focus:outline-signal font-mono"
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-muted mb-1">CVV / CVC</label>
-                  <input
-                    type="password"
-                    defaultValue="888"
-                    className="w-full px-3 py-2 bg-ink-raised border border-line rounded-lg text-paper focus:outline-2 focus:outline-offset-1 focus:outline-signal font-mono"
-                    required
-                  />
-                </div>
-              </div>
-            </div>
-          )}
-
-          {selectedMethod === 'upi' && (
-            <div className="p-4 bg-ink rounded-xl border border-line text-xs space-y-2">
-              <label className="block text-muted">Enter UPI Virtual Payment Address (VPA)</label>
-              <input
-                type="text"
-                defaultValue={`${details.customerEmail.split('@')[0]}@okaxis`}
-                className="w-full px-3 py-2 bg-ink-raised border border-line rounded-lg text-paper focus:outline-2 focus:outline-offset-1 focus:outline-signal font-mono"
-                required
-              />
-            </div>
-          )}
-
-          {selectedMethod === 'netbanking' && (
-            <div className="p-4 bg-ink rounded-xl border border-line text-xs space-y-2">
-              <label className="block text-muted">Choose Bank</label>
-              <select className="w-full px-3 py-2 bg-ink-raised border border-line rounded-lg text-paper focus:outline-2 focus:outline-offset-1 focus:outline-signal">
-                <option>HDFC Bank</option>
-                <option>ICICI Bank</option>
-                <option>State Bank of India (SBI)</option>
-                <option>Axis Bank</option>
-              </select>
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="mt-2 w-full rounded-full bg-signal py-3 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:opacity-50"
-          >
-            {submitting ? 'Processing Payment...' : `Pay ₹${details.amount?.toLocaleString()} & Settle`}
-          </button>
-        </form>
-
-        <p className="text-[11px] text-center text-muted">
-          Powered by RecoverIQ Autonomous Recovery & Razorpay Test Integration.
+    <Shell merchantName={merchantName}>
+      <div className="border-b border-line p-6 sm:p-8">
+        <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-muted">Amount due</p>
+        <p className="mt-3 font-display text-5xl leading-none tracking-tight text-paper">{amount}</p>
+        <p className="mt-4 text-sm leading-relaxed text-muted">
+          Hi {details.customerName}, your last payment{merchantName ? ` to ${merchantName}` : ''} didn&apos;t go through (
+          <span className="text-hold">{reasonLabel(details.failureReason).toLowerCase()}</span>). Pay securely below with card, UPI or net banking.
         </p>
-
       </div>
-    </div>
+
+      <div className="space-y-4 p-6 sm:p-8">
+        {payError && (
+          <p role="alert" className="rounded-lg bg-stop/10 px-3 py-2.5 text-sm text-stop">
+            {payError}
+          </p>
+        )}
+        {!available && (
+          <p role="alert" className="rounded-lg bg-hold/10 px-3 py-2.5 text-sm text-hold">
+            Online payment is not available right now. Please contact the merchant.
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={handlePay}
+          disabled={!available || phase === 'opening'}
+          className="w-full rounded-full bg-signal py-3 text-sm font-semibold text-ink transition-colors hover:bg-paper disabled:opacity-50"
+        >
+          {phase === 'opening' ? 'Opening secure checkout…' : `Pay ${amount}`}
+        </button>
+        <p className="text-center text-[11px] text-muted">Razorpay test mode · no real money moves</p>
+      </div>
+    </Shell>
   );
 }

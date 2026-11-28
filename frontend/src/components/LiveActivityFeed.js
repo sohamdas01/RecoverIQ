@@ -2,7 +2,7 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { actionLabel, relativeTime, shortId } from '@/lib/format';
+import { actionLabel, humanize, relativeTime, shortId } from '@/lib/format';
 
 const EVENT_TITLES = {
   payment_received: 'Failed payment received',
@@ -18,6 +18,9 @@ const EVENT_TITLES = {
   recovery_completed: 'Payment recovered',
   recovery_blocked: 'Blocked by policy',
   recovery_failed: 'Recovery failed',
+  retry_failed: 'Retry attempt failed',
+  review_superseded: 'Review closed, payment already settled',
+  event_replayed: 'Event replayed',
 };
 
 const DOT = {
@@ -28,15 +31,14 @@ const DOT = {
 };
 
 function titleFor(event) {
-  return EVENT_TITLES[event.eventType] || (event.eventType ? event.eventType.replace(/_/g, ' ') : 'Lifecycle event');
+  return EVENT_TITLES[event.eventType] || (event.eventType ? humanize(event.eventType) : 'Lifecycle event');
 }
 
-// The activity endpoint can return the same event more than once (retries and
-// reconciliation write repeats). Show each case/event pair once.
+// The backend already collapses repeats; this guards against an older backend.
 function dedupe(activity) {
   const seen = new Set();
   return activity.filter((event) => {
-    const key = `${event.caseId}|${event.eventType}|${event.action}`;
+    const key = `${event.caseId || event.transactionId}|${event.eventType}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -92,12 +94,9 @@ export default function LiveActivityFeed({ activity = [], loading = false, error
       {events.length > 0 && (
         <ol className="relative flex-1 px-6 py-5">
           <span aria-hidden="true" className="absolute bottom-7 left-[1.78rem] top-7 w-px bg-line" />
-          {events.map((event, idx) => (
-            <li key={`${event.caseId}_${event.eventType}_${idx}`} className="relative">
-              <Link
-                href={`/dashboard/cases/${event.caseId}`}
-                className="group -mx-2 flex items-start gap-4 rounded-lg px-2 py-2.5 transition-colors hover:bg-paper/[0.03]"
-              >
+          {events.map((event, idx) => {
+            const body = (
+              <>
                 <span aria-hidden="true" className="relative mt-1.5 flex size-2.5 shrink-0 items-center justify-center rounded-full bg-ink-raised">
                   <span className={`size-2 rounded-full ${DOT[event.status] || 'bg-paper/50'}`} />
                 </span>
@@ -108,12 +107,24 @@ export default function LiveActivityFeed({ activity = [], loading = false, error
                   </span>
                   <span className="mt-0.5 block truncate text-xs text-muted">
                     {event.action ? `${actionLabel(event.action)} · ` : ''}
-                    <span className="font-mono">{shortId(event.caseId)}</span>
+                    <span className="font-mono">{event.caseId ? shortId(event.caseId) : 'case pending'}</span>
                   </span>
                 </span>
-              </Link>
-            </li>
-          ))}
+              </>
+            );
+            const rowClass = '-mx-2 flex items-start gap-4 rounded-lg px-2 py-2.5';
+            return (
+              <li key={`${event.caseId || event.transactionId}_${event.eventType}_${idx}`} className="relative">
+                {event.caseId ? (
+                  <Link href={`/dashboard/cases/${event.caseId}`} className={`group ${rowClass} transition-colors hover:bg-paper/[0.03]`}>
+                    {body}
+                  </Link>
+                ) : (
+                  <div className={rowClass}>{body}</div>
+                )}
+              </li>
+            );
+          })}
         </ol>
       )}
     </section>

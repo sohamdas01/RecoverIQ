@@ -13,6 +13,7 @@ import {
   formatMoney,
   formatTime,
   humanize,
+  isAwaitingReview,
   methodLabel,
   reasonLabel,
   scoreTone,
@@ -21,6 +22,16 @@ import {
 } from '@/lib/format';
 
 const TONE_TEXT = { signal: 'text-signal', hold: 'text-hold', stop: 'text-stop', muted: 'text-muted' };
+// Feature #19: delayed retry job states.
+const SCHEDULED_LABEL = {
+  scheduled: 'waiting to run',
+  processing: 'running now',
+  executed: 'ran',
+  blocked: 'blocked',
+  skipped: 'skipped',
+  failed: 'failed',
+};
+const SCHEDULED_TONE = { scheduled: 'text-hold', processing: 'text-hold', executed: 'text-signal', blocked: 'text-stop', skipped: 'text-muted', failed: 'text-stop' };
 const field =
   'w-full rounded-lg border border-line bg-ink px-3.5 py-2.5 text-sm text-paper placeholder:text-muted/70 focus-visible:border-signal focus-visible:outline-none';
 const labelText = 'block text-xs font-medium text-paper/85';
@@ -328,13 +339,19 @@ export default function CaseDetailPage({ params }) {
     overrides = [],
     humanReview,
     execution,
+    executionGate,
+    scheduledRetry,
+    scheduledRetryOf,
     status,
     finalAction,
     createdAt,
   } = caseData;
 
   const decision = { status, finalAction, recommendedAction: agent1.recommendation };
-  const isPendingReview = status === 'pending_review';
+  const isPendingReview = isAwaitingReview(decision, transaction);
+  // A review left open on a payment that another case already settled.
+  const isSuperseded = status === 'superseded' || (status === 'pending_review' && !isPendingReview);
+  const paymentRecovered = transaction.status === 'recovered';
   const score = toScore(ml.score ?? ml.probability);
   const scorePct = score === null ? null : Math.round(score * 100);
   const confidence = toScore(agent1.confidence);
@@ -344,6 +361,16 @@ export default function CaseDetailPage({ params }) {
   const review = humanReview || (overrides[0] ? { reviewAction: overrides[0].merchantAction, reasoning: overrides[0].merchantReasoning, reviewedAt: overrides[0].createdAt } : null);
   const policyTone = policy.decision === 'ALLOW' ? 'signal' : policy.decision === 'BLOCK' ? 'stop' : policy.decision ? 'hold' : 'neutral';
   const executed = execution && (execution.success || execution.status === 'success');
+  // The policy allowed the action but the final execution gate refused it (retry cooldown or the
+  // merchant kill switch). Nothing ran.
+  const gate = executionGate || (execution?.result?.blocked
+    ? { ruleId: execution.result.ruleId, reason: execution.result.reason, nextEligibleAt: execution.result.nextEligibleAt }
+    : null);
+  const gateLabel = gate?.ruleId === 'RULE_RETRY_COOLDOWN'
+    ? 'Retry cooldown'
+    : gate?.ruleId === 'RULE_MERCHANT_KILL_SWITCH'
+      ? 'Recovery paused by the merchant'
+      : 'Recovery controls';
 
   const steps = [
     {
@@ -356,8 +383,20 @@ export default function CaseDetailPage({ params }) {
         <p className="text-sm leading-relaxed text-paper/85">
           A payment of{' '}
           <span className="text-paper">{formatMoney(transaction.amount, transaction.currency, { decimals: 2 })}</span> was declined:{' '}
-          <span className="text-stop">{reasonLabel(transaction.failureReason)}</span>
-          {transaction.attemptCount ? ` on attempt ${transaction.attemptCount}` : ''}.
+          <span className="text-stop">{reasonLabel(transaction.failureReason)}</span>.
+          {/* attemptCount keeps counting as retries run, so state it as a running total. */}
+          {transaction.attemptCount ? ` ${transaction.attemptCount} payment attempt${transaction.attemptCount === 1 ? '' : 's'} so far.` : ''}
+          {scheduledRetryOf && (
+            <span className="mt-2 block text-xs text-muted">
+              This case is the scheduled retry from{' '}
+              {scheduledRetryOf.originalCaseId ? (
+                <Link href={`/dashboard/cases/${scheduledRetryOf.originalCaseId}`} className="font-mono text-signal hover:text-paper">
+                  case {shortId(scheduledRetryOf.originalCaseId)}
+                </Link>
+              ) : 'an earlier case'}
+              {scheduledRetryOf.dueAt ? `, due ${formatDateTime(scheduledRetryOf.dueAt)}` : ''}.
+            </span>
+          )}
         </p>
       ),
     },
@@ -488,19 +527,71 @@ export default function CaseDetailPage({ params }) {
       : []),
     {
       key: 'execution',
-      title: isPendingReview ? 'Waiting for a reviewer' : executed ? 'Action executed' : status === 'blocked' ? 'Nothing was executed' : 'Execution',
+      title: isPendingReview
+        ? 'Waiting for a reviewer'
+        : isSuperseded
+          ? 'Closed without action'
+          : gate && !executed
+            ? 'Stopped at the final safety check'
+            : executed
+            ? 'Action executed'
+            : status === 'blocked'
+              ? 'Nothing was executed'
+              : 'Execution',
       time: formatTime(execution?.executedAt),
-      tone: isPendingReview ? 'hold' : executed ? 'signal' : status === 'blocked' ? 'stop' : 'neutral',
+      tone: isPendingReview ? 'hold' : isSuperseded ? 'neutral' : executed ? 'signal' : status === 'blocked' ? 'stop' : 'neutral',
       body: isPendingReview ? (
         <p className="text-sm text-paper/85">The proposed action is held until someone approves, changes or rejects it.</p>
+      ) : gate && !executed ? (
+        <div className="space-y-2 text-sm text-paper/85">
+          <p>
+            The policy engine allowed <span className="text-paper">{actionLabel(gate.proposedAction || finalAction || agent1.recommendation)}</span>, but
+            the last check before execution refused it, so nothing ran and no payment was attempted.
+          </p>
+          <p>
+            <span className="text-stop">{gateLabel}.</span> {gate.reason}
+          </p>
+          {gate.nextEligibleAt && (
+            <p className="text-xs text-muted">Eligible for another attempt after {formatDateTime(gate.nextEligibleAt)}.</p>
+          )}
+        </div>
+      ) : isSuperseded ? (
+        <p className="text-sm text-paper/85">
+          This payment was already {paymentRecovered ? 'recovered' : 'closed'} through another case, so this review was closed
+          and nothing ran. That keeps the customer from being charged twice.
+        </p>
       ) : executed ? (
         <div className="space-y-3 text-sm text-paper/85">
           <p>
             Ran <span className="text-paper">{actionLabel(execution.toolName)}</span>
             {execution.result?.channel ? ` over ${execution.result.channel}` : ''}
-            {execution.result?.outcome ? ` · ${humanize(execution.result.outcome).toLowerCase()}` : ''}.
+            {paymentRecovered
+              ? ' · the customer paid'
+              : execution.result?.outcome
+                ? ` · ${humanize(execution.result.outcome).toLowerCase()}`
+                : ''}
+            .
           </p>
-          {recoveryUrl && (
+          {scheduledRetry && (
+            <div className="rounded-lg border border-line px-3 py-2.5 text-xs">
+              <p className="text-paper">
+                Retry due {formatDateTime(scheduledRetry.dueAt)} ·{' '}
+                <span className={SCHEDULED_TONE[scheduledRetry.status] || 'text-muted'}>{SCHEDULED_LABEL[scheduledRetry.status] || humanize(scheduledRetry.status)}</span>
+              </p>
+              {(scheduledRetry.reason || scheduledRetry.lastError) && (
+                <p className="mt-1 text-muted">{scheduledRetry.reason || scheduledRetry.lastError}</p>
+              )}
+              {scheduledRetry.retryDecisionId && (
+                <Link href={`/dashboard/cases/${scheduledRetry.retryDecisionId}`} className="mt-1.5 inline-block font-mono text-[11px] text-signal hover:text-paper">
+                  retry case {shortId(scheduledRetry.retryDecisionId)} →
+                </Link>
+              )}
+            </div>
+          )}
+          {!recoveryUrl && !paymentRecovered && execution.toolName === 'send_recovery_message' && (
+            <p className="text-xs text-muted">No recovery-page link was recorded for this case.</p>
+          )}
+          {recoveryUrl && !paymentRecovered && (
             <a href={recoveryUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-sm text-signal hover:text-paper">
               Open the customer&apos;s recovery page ↗
             </a>
@@ -533,7 +624,7 @@ export default function CaseDetailPage({ params }) {
         eyebrow={`Case ${shortId(caseId)} · opened ${formatDateTime(createdAt || transaction.createdAt)}`}
         title={`${formatMoney(transaction.amount, transaction.currency)} from ${customer.name || 'an unknown customer'}`}
         subtitle={`${reasonLabel(transaction.failureReason)} · ${actionLabel(finalAction || agent1.recommendation)} · ${
-          policy.decision === 'ALLOW' ? 'cleared automatically' : policy.decision === 'BLOCK' ? 'blocked by policy' : isPendingReview ? 'waiting for a reviewer' : 'needed a reviewer'
+          policy.decision === 'ALLOW' ? 'cleared automatically' : policy.decision === 'BLOCK' ? 'blocked by policy' : isPendingReview ? 'waiting for a reviewer' : isSuperseded ? 'review closed, already settled' : 'needed a reviewer'
         }`}
         onRefresh={loadCase}
         refreshing={loading}
