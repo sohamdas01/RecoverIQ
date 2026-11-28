@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import AuthCta from '@/components/landing/AuthCta';
 import CaseTrace from '@/components/landing/CaseTrace';
+import MobileNav from '@/components/landing/MobileNav';
 import PlatformExplorer from '@/components/landing/PlatformExplorer';
 
 const FACTS = [
@@ -93,6 +94,12 @@ const VERDICTS = [
   },
 ];
 
+const SECTIONS = [
+  { href: '#pipeline', label: 'Pipeline' },
+  { href: '#guardrails', label: 'Guardrails' },
+  { href: '#platform', label: 'Platform' },
+];
+
 const STACK = 'Next.js · Node.js · FastAPI · Kafka · PostgreSQL · Redis · XGBoost · Qdrant';
 
 const focusRing = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal';
@@ -111,14 +118,15 @@ export default function HomePage() {
           <Link href="/" className={`rounded font-display text-2xl tracking-tight ${focusRing}`}>
             RecoverIQ
           </Link>
-          <div className="flex items-center gap-7">
-            <a href="#pipeline" className={`hidden md:block ${navLink}`}>Pipeline</a>
-            <a href="#guardrails" className={`hidden md:block ${navLink}`}>Guardrails</a>
-            <a href="#platform" className={`hidden md:block ${navLink}`}>Platform</a>
+          <div className="flex items-center gap-3 md:gap-7">
+            {SECTIONS.map((s) => (
+              <a key={s.href} href={s.href} className={`hidden md:block ${navLink}`}>{s.label}</a>
+            ))}
             <AuthCta
               signedInLabel="Dashboard"
               className={`rounded-full border border-line px-4 py-2 text-sm font-medium transition-colors hover:border-paper ${focusRing}`}
             />
+            <MobileNav links={SECTIONS} />
           </div>
         </nav>
       </header>
