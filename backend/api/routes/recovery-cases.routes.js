@@ -15,6 +15,8 @@ import {
   modifyRecoveryCase,
   rejectRecoveryCase,
   askRecoverIQ,
+  getAskHistory,
+  clearAskHistory,
 } from '../controllers/recovery-cases.controller.js';
 
 const router = Router();
@@ -25,6 +27,13 @@ router.use(requireMerchantAuth);
 
 // POST /api/admin/recovery-cases/ask
 router.post('/ask', requireRole(...ROLE_GROUPS.READ), askRecoverIQ);
+
+// The caller's own Ask RecoverIQ conversation. Clearing is a POST because the API's CORS policy
+// only allows GET and POST from the dashboard.
+// GET  /api/admin/recovery-cases/ask/history
+// POST /api/admin/recovery-cases/ask/history/clear
+router.get('/ask/history', requireRole(...ROLE_GROUPS.READ), getAskHistory);
+router.post('/ask/history/clear', requireRole(...ROLE_GROUPS.READ), clearAskHistory);
 
 // GET /api/admin/recovery-cases/activity
 router.get('/activity', requireRole(...ROLE_GROUPS.READ), getRecoveryActivity);

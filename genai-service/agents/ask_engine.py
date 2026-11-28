@@ -8,6 +8,22 @@ from typing import Dict, Any, List, Optional
 from agents.schemas import AskRecoverIQInput, AskRecoverIQOutput, EvidenceReference
 
 
+_CASE_POLICY_STAGES = ("6_policy", "6b_execution_gate", "7_human_review")
+
+
+def _is_case_policy_stage(ev: Dict[str, Any]) -> bool:
+    return str(ev.get("stage", "")) in _CASE_POLICY_STAGES
+
+
+def _who(ev: Dict[str, Any], case_id: Optional[str]) -> str:
+    """Names the case an answer is about, e.g. 'The latest blocked case, ₹500 from Asha (case 1a2b3c4d)'."""
+    subject = ev.get("subject")
+    if subject:
+        return subject if str(subject).startswith("The latest") else f"Case {subject}"
+    cid = ev.get("caseId") or case_id
+    return f"Case {str(cid)[:8]}" if cid else "This case"
+
+
 class AskRecoverIQEngine:
     """
     Synthesizes natural language answers to merchant inquiries strictly grounded in supplied evidence.
@@ -37,14 +53,24 @@ class AskRecoverIQEngine:
             stages.setdefault(st, []).append(ev)
 
         # 2. Query Routing & Evidence Extraction
-        # Intent: Block Reason
+        # Intent: Block Reason. Only an actual BLOCK record of a case (policy, execution gate or the
+        # policy re-run after a review) explains a block; a summary that merely mentions "blocked"
+        # never does, and a case that was not blocked is reported as such.
         if "block" in q_lower or "why was this case blocked" in q_lower or "why blocked" in q_lower:
-            policy_evs = [e for e in evidence_list if "block" in str(e.get("detail", "")).lower() or "block" in str(e.get("ruleId", "")).lower() or e.get("policyDecision") == "BLOCK" or "6_policy" in str(e.get("stage", ""))]
-            if policy_evs:
-                ev = policy_evs[0]
+            block_evs = [e for e in evidence_list if e.get("policyDecision") == "BLOCK" and _is_case_policy_stage(e)]
+            if block_evs:
+                ev = block_evs[0]
                 rule_id = ev.get("ruleId") or "POLICY_GUARDRAIL_BLOCK"
                 detail = ev.get("detail") or "Transaction recovery action was blocked by safety guardrails."
-                ans = f"This case was blocked by the Policy Engine under rule **{rule_id}**. Evidence details: {detail} No automated recovery or payment retry was authorized."
+                primary = ev.get("primaryRule") or {}
+                secondary = ev.get("secondaryRules") or []
+                if primary.get("reason") and secondary:
+                    # Primary and secondary rules are stated separately, each with its own reason.
+                    ans = f"{_who(ev, case_id)} was blocked under primary rule **{primary.get('ruleId') or rule_id}**: {primary['reason']}"
+                    for rule in secondary:
+                        ans += f"\n\nSecondary rule, also triggered and recorded separately: **{rule.get('ruleId')}**: {rule.get('reason') or 'no reason recorded'}"
+                else:
+                    ans = f"{_who(ev, case_id)} was blocked under rule **{rule_id}**. Evidence details: {detail}"
                 citations.append(EvidenceReference(
                     caseId=ev.get("caseId") or case_id,
                     stage="Policy Guardrail",
@@ -52,16 +78,44 @@ class AskRecoverIQEngine:
                     timestamp=ev.get("timestamp"),
                     detail=detail,
                 ))
+                # The payment's own history (original failure, which case recovered it, duplicate event,
+                # current status), only when the backend found it in the database for this case.
+                block_case = ev.get("caseId") or case_id
+                history = next((e for e in evidence_list if str(e.get("stage", "")) == "payment_history"
+                                and (not e.get("caseId") or e.get("caseId") == block_case)), None)
+                if history and history.get("detail"):
+                    ans += f"\n\n{history['detail']}"
+                    citations.append(EvidenceReference(
+                        caseId=history.get("caseId") or block_case,
+                        stage="Payment History",
+                        timestamp=history.get("timestamp"),
+                        detail=history["detail"],
+                    ))
+                else:
+                    ans += " No automated recovery or payment retry was authorized."
+                return AskRecoverIQOutput(answer=ans, evidence=citations, isGrounded=True)
+            policy_ev = next((e for e in evidence_list if str(e.get("stage", "")) == "6_policy"), None)
+            if policy_ev:
+                rule_id = policy_ev.get("ruleId") or "unknown rule"
+                detail = policy_ev.get("detail") or ""
+                ans = f"{_who(policy_ev, case_id)} was not blocked: the Policy Engine decision was **{policy_ev.get('policyDecision')}** (rule {rule_id}). {detail}"
+                citations.append(EvidenceReference(
+                    caseId=policy_ev.get("caseId") or case_id,
+                    stage="Policy Guardrail",
+                    ruleId=rule_id,
+                    timestamp=policy_ev.get("timestamp"),
+                    detail=detail,
+                ))
                 return AskRecoverIQOutput(answer=ans, evidence=citations, isGrounded=True)
 
-        # Intent: Approval Requirement
+        # Intent: Approval Requirement (only a REQUIRE_APPROVAL policy record of a case)
         if "approval" in q_lower or "require approval" in q_lower or "human review" in q_lower:
-            hitl_evs = [e for e in evidence_list if "approval" in str(e.get("detail", "")).lower() or "require_approval" in str(e.get("detail", "")).lower() or e.get("policyDecision") == "REQUIRE_APPROVAL" or "6_policy" in str(e.get("stage", "")) or "7_human" in str(e.get("stage", ""))]
+            hitl_evs = [e for e in evidence_list if e.get("policyDecision") == "REQUIRE_APPROVAL" and _is_case_policy_stage(e)]
             if hitl_evs:
                 ev = hitl_evs[0]
                 rule_id = ev.get("ruleId") or "REQUIRE_APPROVAL"
                 detail = ev.get("detail") or "Transaction parameters required manual merchant review before execution."
-                ans = f"This case required merchant approval because the Policy Engine flagged it under rule **{rule_id}**. Summary: {detail} It was placed in the Human-in-the-Loop queue for merchant authorization."
+                ans = f"{_who(ev, case_id)} required merchant approval because the Policy Engine flagged it under rule **{rule_id}**. Summary: {detail} It was placed in the Human-in-the-Loop queue for merchant authorization."
                 citations.append(EvidenceReference(
                     caseId=ev.get("caseId") or case_id,
                     stage="Policy Gating / HITL",
@@ -78,7 +132,9 @@ class AskRecoverIQEngine:
                 ev = agent1_evs[0]
                 action = ev.get("action") or "attempt_recovery"
                 detail = ev.get("detail") or f"Agent 1 recommended {action} based on failure classification."
-                ans = f"Agent 1 (Recovery Analyst) recommended action **{action}**. Rationale: {detail}"
+                # State the recommendation once, then only the rationale from the evidence line.
+                rationale = detail.split("Rationale:", 1)[1].strip() if "Rationale:" in detail else ""
+                ans = f"Agent 1 (Recovery Analyst) recommended action **{action}**." + (f" Rationale: {rationale}" if rationale else "")
                 citations.append(EvidenceReference(
                     caseId=ev.get("caseId") or case_id,
                     stage="Agent 1 (Recovery Analyst)",
@@ -120,13 +176,19 @@ class AskRecoverIQEngine:
                 ))
                 return AskRecoverIQOutput(answer=ans, evidence=citations, isGrounded=True)
 
-        # Intent: Revenue Recovered / Statistics
+        # Intent: Revenue Recovered / Statistics. Without a selected case, only the complete-dataset
+        # summary (stage aggregate_metrics) may answer: one case's line or an activity event is a
+        # fragment, not the merchant's revenue.
         if "revenue" in q_lower or "how much" in q_lower or "amount" in q_lower or "recovered" in q_lower:
-            rev_evs = [e for e in evidence_list if "amount" in str(e.get("detail", "")).lower() or "revenue" in str(e.get("detail", "")).lower() or "recovered" in str(e.get("detail", "")).lower() or "outcome" in str(e.get("stage", "")).lower()]
+            aggregate = [e for e in evidence_list if str(e.get("stage", "")) == "aggregate_metrics"]
+            if case_id:
+                rev_evs = aggregate or [e for e in evidence_list if "amount" in str(e.get("detail", "")).lower() or "revenue" in str(e.get("detail", "")).lower() or "recovered" in str(e.get("detail", "")).lower() or "outcome" in str(e.get("stage", "")).lower()]
+            else:
+                rev_evs = aggregate
             if rev_evs:
                 ev = rev_evs[0]
                 detail = ev.get("detail") or "Revenue and recovery metrics retrieved from transaction records."
-                ans = f"Recovery revenue status: {detail}"
+                ans = detail if ev.get("stage") == "aggregate_metrics" else f"Recovery revenue status: {detail}"
                 citations.append(EvidenceReference(
                     caseId=ev.get("caseId") or case_id,
                     stage="Revenue & Outcome Telemetry",
@@ -134,6 +196,12 @@ class AskRecoverIQEngine:
                     detail=detail,
                 ))
                 return AskRecoverIQOutput(answer=ans, evidence=citations, isGrounded=True)
+            if not case_id:
+                return AskRecoverIQOutput(
+                    answer="The complete revenue figures are not available in the supplied evidence, so I will not estimate them.",
+                    evidence=[],
+                    isGrounded=False,
+                )
 
         # Intent: Why wasn't payment retried?
         if "retry" in q_lower or "retried" in q_lower:
