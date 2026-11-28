@@ -1,5 +1,10 @@
 import { Router } from 'express';
-import { simulatePurchaseFailure, simulateBatchFailures } from '../controllers/simulate.controller.js';
+import {
+  simulatePurchaseFailure,
+  simulateBatchFailures,
+  listRazorpaySimulationProducts,
+  createRazorpaySimulationOrder,
+} from '../controllers/simulate.controller.js';
 import { requireMerchantAuth, requireRole, ROLE_GROUPS } from '../middleware/auth.middleware.js';
 import { isSimulationEnabled } from '../../services/config/index.js';
 
@@ -17,5 +22,9 @@ router.use(requireMerchantAuth, requireRole(...ROLE_GROUPS.ADMIN));
 
 router.post('/purchase', simulatePurchaseFailure);
 router.post('/batch', simulateBatchFailures);
+
+// Real Razorpay TEST-mode checkout (feature #2). Prices come from the server-side catalogue.
+router.get('/razorpay/products', listRazorpaySimulationProducts);
+router.post('/razorpay/order', createRazorpaySimulationOrder);
 
 export default router;
