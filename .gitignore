@@ -102,3 +102,13 @@ CLAUDE.md
 # Local-only test files (kept out of the repo)
 backend/tests/google-sign-in.test.js
 backend/tests/recovery-outcome-classification.test.js
+
+# Stale per-workspace lockfile: CI (`npm ci` in ./backend) and the backend Docker image both install
+# from the root package-lock.json (npm workspaces), so this file is never used.
+backend/package-lock.json
+
+# Test run output (generated, never needed)
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
