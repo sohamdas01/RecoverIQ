@@ -3,12 +3,39 @@ import { executeScheduleRetry } from './schedule-retry.tool.js';
 import { executeSendRecoveryMessage } from './send-recovery-message.tool.js';
 import { executeEscalateToHuman } from './escalate-to-human.tool.js';
 import { executeLogOutcome } from './log-outcome.tool.js';
+import { enforceAtExecution } from '../policy/recovery-controls.js';
 
 export async function executeTool(toolName, params) {
   try {
+    // Feature #15: last backend check before anything runs. Re-reads the merchant kill switch and,
+    // for a payment attempt, atomically claims the retry cooldown, so neither can be bypassed by a
+    // stale policy decision or by two requests racing for the same payment.
+    const gate = await enforceAtExecution(toolName, params);
+    if (!gate.allowed) {
+      return {
+        success: false,
+        toolName,
+        blocked: true,
+        output: { blocked: true, ruleId: gate.ruleId, reason: gate.reason, nextEligibleAt: gate.nextEligibleAt || null },
+        error: gate.reason,
+      };
+    }
+
     switch (toolName) {
       case 'attempt_recovery': {
         const result = await executeAttemptRecovery(params);
+        if (result.alreadySettled) {
+          // Refused, not failed: nothing was charged, and a 'failed' outcome must not mark a settled
+          // payment as unpaid again.
+          const ruleId = result.transactionStatus === 'abandoned' ? 'RULE_TERMINAL_STATE_ABANDONED' : 'RULE_TERMINAL_STATE_RECOVERED';
+          return {
+            success: false,
+            toolName: 'attempt_recovery',
+            blocked: true,
+            output: { blocked: true, ruleId, reason: result.message, nextEligibleAt: null, alreadySettled: true, transactionStatus: result.transactionStatus },
+            error: result.message,
+          };
+        }
         return {
           success: result.success,
           toolName: 'attempt_recovery',

@@ -13,10 +13,11 @@ import crypto from 'crypto';
 import { RecoveryAnalystClient } from '../agents/recovery-analyst.client.js';
 import { RecoveryExecutorClient } from '../agents/recovery-executor.client.js';
 import { evaluatePolicy, POLICY_DECISIONS } from '../policy/index.js';
+import { loadRecoveryControls } from '../policy/recovery-controls.js';
 import { executeTool } from '../tools/index.js';
 import { getMLPrediction } from '../ml/index.js';
 import { ObservabilityService, AUDIT_EVENT_TYPES, withSpan } from '../observability/index.js';
-import { createDecision } from '../../db/queries/decisions.queries.js';
+import { createDecision, markDecisionExecutionRejected, supersedeStaleReviews } from '../../db/queries/decisions.queries.js';
 import { createAction, updateActionResult } from '../../db/queries/actions.queries.js';
 import { EVENT_TYPES, OUTCOME_TYPES, classifyToolOutcome } from '../../kafka/schemas/events.schema.js';
 import { logger, updateCorrelationContext } from '../logger/index.js';
@@ -24,7 +25,31 @@ import { metrics } from '../metrics/index.js';
 
 const orchestratorLogger = logger.withComponent('recovery_orchestrator');
 
+/** Raised when another run of the same pipeline event already created its case (migration 0006). */
+export class PipelineEventAlreadyHasCaseError extends Error {
+  constructor(pipelineEventId) {
+    super(`Pipeline event ${pipelineEventId} already has a case; another run of this event owns it.`);
+    this.code = 'PIPELINE_EVENT_ALREADY_HAS_CASE';
+    this.pipelineEventId = pipelineEventId;
+    this.isPermanent = true;
+  }
+}
+
+function isPipelineEventUniqueViolation(err) {
+  const pgErr = err?.cause?.code ? err.cause : err;
+  return pgErr?.code === '23505' && String(pgErr.constraint || pgErr.message || '').includes('decisions_pipeline_event_uidx');
+}
+
 export class RecoveryOrchestrator {
+  /**
+   * Reads the persisted kill switch + cooldown for the policy context (feature #15). A separate
+   * method so tests can reproduce the race where this read goes stale before execution; the atomic
+   * execution gate in executeTool() is what has the final say.
+   */
+  static async loadRecoveryControls(transactionId) {
+    return loadRecoveryControls(transactionId);
+  }
+
   /**
    * Orchestrates the complete end-to-end recovery pipeline for an authoritative transaction
    *
@@ -34,6 +59,12 @@ export class RecoveryOrchestrator {
    * @param {Object} [params.customerStats] Historical customer stats
    * @param {string} [params.originalEventId] Ingestion event ID for tracing
    * @param {Object} [params.options] Execution options
+   * @param {string} [params.options.pipelineEventId] Consumed Kafka event this run belongs to. Stamped on
+   *   the case (unique: one case per event), used as the action idempotency key prefix.
+   * @param {string} [params.options.outcomeEventId] Stable outcome eventId (so a re-publish after a
+   *   crash is de-duplicated by the outcome consumer). Random when omitted.
+   * @param {Object} [params.options.hooks] Test seam: `checkpoint(stage, info)` is awaited at
+   *   'decision_persisted' and 'tool_executed' (after the tool returned, before its result is stored).
    * @returns {Promise<Object>} Complete pipeline result with decision, execution, and outcome payload
    */
   static async orchestrateRecovery({
@@ -47,6 +78,10 @@ export class RecoveryOrchestrator {
   }) {
     const eventId = directEventId || options.eventId || crypto.randomUUID();
     const replayEventId = directReplayEventId || options.replayEventId || null;
+    const pipelineEventId = options.pipelineEventId || null;
+    const checkpoint = async (stage, info) => {
+      if (typeof options.hooks?.checkpoint === 'function') await options.hooks.checkpoint(stage, info);
+    };
 
     return withSpan('recovery.pipeline', {
       attributes: {
@@ -178,6 +213,8 @@ export class RecoveryOrchestrator {
       proposedAction: agent2Proposal.proposedAction,
       toolParams: sanitizedParams,
       metadata: transaction.metadata || {},
+      // Feature #15: persisted kill switch + retry cooldown, read from PostgreSQL (never from the event).
+      recoveryControls: await RecoveryOrchestrator.loadRecoveryControls(transaction.id),
     };
 
     // -------------------------------------------------------------
@@ -232,7 +269,7 @@ export class RecoveryOrchestrator {
       ? 'pending_review'
       : 'blocked';
 
-    const decision = await createDecision({
+    const decisionInput = {
       transactionId: transaction.id,
       agentAnalystResponse: {
         lineage: {
@@ -240,6 +277,15 @@ export class RecoveryOrchestrator {
           eventId,
           originalEventId: originalEventId || null,
           replayEventId: replayEventId || null,
+          // One case per consumed event (unique index, migration 0006).
+          ...(pipelineEventId ? { pipelineEventId } : {}),
+          // Feature #19: set when this decision is the execution of a due scheduled retry.
+          ...(options.scheduledRetry ? {
+            scheduledRetryJobId: options.scheduledRetry.jobId,
+            scheduledRetryRunKey: options.scheduledRetry.runKey,
+            scheduledRetryOriginalCaseId: options.scheduledRetry.originalDecisionId,
+            scheduledRetryDueAt: options.scheduledRetry.dueAt,
+          } : {}),
         },
         ml: {
           modelName: 'recoveriq-xgboost',
@@ -305,7 +351,15 @@ export class RecoveryOrchestrator {
       finalAction: policyResult.decision === POLICY_DECISIONS.ALLOW ? agent2Proposal.proposedAction : undefined,
       reasoning: `${agent2Proposal.rationale} | Policy: ${policyResult.reason}`,
       status: decisionStatus,
-    });
+    };
+    let decision;
+    try {
+      decision = await createDecision(decisionInput);
+    } catch (err) {
+      if (pipelineEventId && isPipelineEventUniqueViolation(err)) throw new PipelineEventAlreadyHasCaseError(pipelineEventId);
+      throw err;
+    }
+    await checkpoint('decision_persisted', { decisionId: decision.id, decisionStatus });
 
     updateCorrelationContext({ caseId: decision.id });
     pipelineSpan.setAttribute('case.id', decision.id);
@@ -327,6 +381,9 @@ export class RecoveryOrchestrator {
 
     if (policyResult.decision === POLICY_DECISIONS.ALLOW) {
       const toolExecStartTime = Date.now();
+      // Stable per event + action: a gateway that supports idempotency keys would receive this, and it
+      // is recorded on the action row so a reconciliation can match the external attempt.
+      const idempotencyKey = pipelineEventId ? `${pipelineEventId}:${agent2Proposal.proposedAction}` : undefined;
 
       // Record pending action in DB
       const actionRecord = await createAction({
@@ -337,6 +394,7 @@ export class RecoveryOrchestrator {
           transactionId: transaction.id,
           amount: parseFloat(transaction.amount),
           currency: transaction.currency,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         },
         status: 'pending',
       });
@@ -354,50 +412,63 @@ export class RecoveryOrchestrator {
           transactionId: transaction.id,
           amount: parseFloat(transaction.amount),
           currency: transaction.currency,
+          actionId: actionRecord?.id, // lets schedule_retry turn this action row into a durable job
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         });
         toolSpan.setAttribute('tool.success', !!result.success);
         return result;
       });
+      await checkpoint('tool_executed', { decisionId: decision.id, actionId: actionRecord?.id, success: !!executionResult.success });
 
       const execDurationMs = Date.now() - toolExecStartTime;
-      metrics.recordToolExecution(agent2Proposal.proposedAction, executionResult.success, execDurationMs / 1000);
 
-      orchestratorLogger.info('tool_execution_completed', {
-        event: 'tool_execution_completed',
-        toolName: agent2Proposal.proposedAction,
-        success: executionResult.success,
-        durationMs: execDurationMs,
-      });
-
-      // Update action record in DB
-      if (actionRecord?.id) {
-        await updateActionResult(
-          actionRecord.id,
-          executionResult.success ? 'success' : 'failed',
-          ObservabilityService.sanitizeForAudit(executionResult.output || {})
-        );
-      }
-
-      // Record Execution Audit Event
-      await ObservabilityService.recordLifecycleEvent({
-        transactionId: transaction.id,
-        caseId: decision.id,
-        eventId,
-        eventType: AUDIT_EVENT_TYPES.ACTION_EXECUTED,
-        details: {
-          toolName: agent2Proposal.proposedAction,
-          durationMs: execDurationMs,
-          success: executionResult.success,
-          output: ObservabilityService.sanitizeForAudit(executionResult.output || {}),
-        },
-      });
-
-      // Determine outcome classification
-      if (!executionResult.success) {
-        outcomeEventType = EVENT_TYPES.RECOVERY_FAILED;
-        outcomeStatus = OUTCOME_TYPES.FAILED;
+      if (executionResult.blocked) {
+        // The final execution gate refused (retry cooldown already claimed, or the merchant paused
+        // recovery after the policy read). Nothing ran, so the case must not read as executed.
+        ({ decision, outcomeEventType, outcomeStatus } = await RecoveryOrchestrator.recordExecutionGateRejection({
+          decision, transaction, eventId, actionRecord, executionResult, policyResult,
+          proposedAction: agent2Proposal.proposedAction,
+        }));
       } else {
-        ({ eventType: outcomeEventType, outcome: outcomeStatus } = classifyToolOutcome(agent2Proposal.proposedAction));
+        metrics.recordToolExecution(agent2Proposal.proposedAction, executionResult.success, execDurationMs / 1000);
+
+        orchestratorLogger.info('tool_execution_completed', {
+          event: 'tool_execution_completed',
+          toolName: agent2Proposal.proposedAction,
+          success: executionResult.success,
+          durationMs: execDurationMs,
+        });
+
+        // Update action record in DB
+        if (actionRecord?.id) {
+          await updateActionResult(
+            actionRecord.id,
+            executionResult.success ? 'success' : 'failed',
+            ObservabilityService.sanitizeForAudit(executionResult.output || {})
+          );
+        }
+
+        // Record Execution Audit Event
+        await ObservabilityService.recordLifecycleEvent({
+          transactionId: transaction.id,
+          caseId: decision.id,
+          eventId,
+          eventType: AUDIT_EVENT_TYPES.ACTION_EXECUTED,
+          details: {
+            toolName: agent2Proposal.proposedAction,
+            durationMs: execDurationMs,
+            success: executionResult.success,
+            output: ObservabilityService.sanitizeForAudit(executionResult.output || {}),
+          },
+        });
+
+        // Determine outcome classification
+        if (!executionResult.success) {
+          outcomeEventType = EVENT_TYPES.RECOVERY_FAILED;
+          outcomeStatus = OUTCOME_TYPES.FAILED;
+        } else {
+          ({ eventType: outcomeEventType, outcome: outcomeStatus } = classifyToolOutcome(agent2Proposal.proposedAction));
+        }
       }
 
     } else if (policyResult.decision === POLICY_DECISIONS.REQUIRE_APPROVAL) {
@@ -422,6 +493,14 @@ export class RecoveryOrchestrator {
           reasons: policyResult.reasons,
         },
       });
+
+      // The payment may have been settled by another case while this one was being analysed
+      // (policy saw the older status). A review on a settled payment could never run, so close it
+      // now rather than leaving it in the queue. No-op while the payment is still open.
+      const closed = await supersedeStaleReviews(transaction.id, {
+        reason: 'Payment was settled by another case while this case was being analysed.',
+      });
+      if (closed.some((c) => c.id === decision.id)) decision = { ...decision, status: 'superseded' };
 
     } else {
       outcomeEventType = EVENT_TYPES.RECOVERY_FAILED;
@@ -460,7 +539,7 @@ export class RecoveryOrchestrator {
     });
 
     const outcomePayload = {
-      eventId: crypto.randomUUID(),
+      eventId: options.outcomeEventId || crypto.randomUUID(),
       eventType: outcomeEventType,
       occurredAt: new Date().toISOString(),
       transactionId: transaction.id,
@@ -511,5 +590,61 @@ export class RecoveryOrchestrator {
       durationMs: totalDurationMs,
     };
     });
+  }
+
+  /**
+   * Records an execution-gate refusal consistently across every store, without rewriting history:
+   *  - action record   -> 'skipped', with the gate's rule and reason
+   *  - decision        -> 'blocked', no final action, + executionGate { ruleId, reason, nextEligibleAt }
+   *                       (the original policy evaluation stays as recorded)
+   *  - audit trail     -> a recovery_blocked event from stage 'execution_gate' (no "action executed")
+   *  - outcome         -> RECOVERY_FAILED / BLOCKED, so reconciliation also lands on 'blocked'
+   */
+  static async recordExecutionGateRejection({ decision, transaction, eventId, actionRecord, executionResult, policyResult, proposedAction }) {
+    const output = executionResult.output || {};
+    const executionGate = {
+      stage: 'execution_gate',
+      rejected: true,
+      ruleId: output.ruleId || null,
+      reason: output.reason || executionResult.error || 'Execution refused by recovery controls',
+      nextEligibleAt: output.nextEligibleAt || null,
+      proposedAction,
+      policyDecisionAtEvaluation: policyResult.decision,
+      rejectedAt: new Date().toISOString(),
+    };
+
+    if (actionRecord?.id) {
+      await updateActionResult(actionRecord.id, 'skipped', ObservabilityService.sanitizeForAudit(output));
+    }
+    const updated = await markDecisionExecutionRejected(decision.id, executionGate);
+
+    orchestratorLogger.warn('execution_gate_rejected', {
+      event: 'execution_gate_rejected',
+      caseId: decision.id,
+      ruleId: executionGate.ruleId,
+      proposedAction,
+      nextEligibleAt: executionGate.nextEligibleAt,
+    });
+
+    await ObservabilityService.recordLifecycleEvent({
+      transactionId: transaction.id,
+      caseId: decision.id,
+      eventId,
+      eventType: AUDIT_EVENT_TYPES.RECOVERY_BLOCKED,
+      details: {
+        stage: 'execution_gate',
+        primaryRuleId: executionGate.ruleId,
+        reasons: [executionGate.reason],
+        nextEligibleAt: executionGate.nextEligibleAt,
+        proposedAction,
+        policyDecisionAtEvaluation: policyResult.decision,
+      },
+    });
+
+    return {
+      decision: updated || { ...decision, status: 'blocked', finalAction: null },
+      outcomeEventType: EVENT_TYPES.RECOVERY_FAILED,
+      outcomeStatus: OUTCOME_TYPES.BLOCKED,
+    };
   }
 }

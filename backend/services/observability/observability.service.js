@@ -7,10 +7,11 @@
  * and sanitized live recovery activity streaming.
  */
 
-import { getDecisionById, getRecentDecisions } from '../../db/queries/decisions.queries.js';
+import { getDecisionById, getRecentDecisions, getDecisionsByIdsOrTransactions } from '../../db/queries/decisions.queries.js';
 import { getActionsByDecisionId } from '../../db/queries/actions.queries.js';
 import { getOverridesByDecisionId } from '../../db/queries/overrides.queries.js';
 import { createMessage, getMessagesByTransactionId, getRecentMessages } from '../../db/queries/messages.queries.js';
+import { getScheduledRetryForDecision } from '../../db/queries/scheduled-retries.queries.js';
 import { logger } from '../logger/index.js';
 import { resolveScope } from '../auth/tenant-scope.js';
 
@@ -134,14 +135,33 @@ export class ObservabilityService {
       getRecentDecisions(rawLimit, scope).catch(() => []),
     ]);
 
-    // Build map of decisions for fast metadata enrichment
+    // Build map of decisions for fast metadata enrichment. Decisions come back
+    // newest first, so the first one seen per transaction is its latest case.
     const decisionMap = new Map();
     const txnToDecMap = new Map();
-    for (const item of recentDecisions) {
-      if (item.decision) {
-        decisionMap.set(item.decision.id, item);
-        txnToDecMap.set(item.decision.transactionId, item);
-      }
+    const indexDecision = (item) => {
+      if (!item?.decision) return;
+      if (!decisionMap.has(item.decision.id)) decisionMap.set(item.decision.id, item);
+      if (!txnToDecMap.has(item.decision.transactionId)) txnToDecMap.set(item.decision.transactionId, item);
+    };
+    recentDecisions.forEach(indexDecision);
+
+    // Messages about older cases (e.g. a reviewer approving a case from last
+    // week) fall outside the recent-decisions window. Look those cases up so
+    // every event links to its case id, never to the transaction id.
+    const missingIds = new Set();
+    const missingTxns = new Set();
+    for (const msg of recentMsgs) {
+      const msgCaseId = msg.details?.caseId;
+      if (msgCaseId && !decisionMap.has(msgCaseId)) missingIds.add(msgCaseId);
+      if (!msgCaseId && msg.transactionId && !txnToDecMap.has(msg.transactionId)) missingTxns.add(msg.transactionId);
+    }
+    if (missingIds.size || missingTxns.size) {
+      const extra = await getDecisionsByIdsOrTransactions(
+        { ids: [...missingIds], transactionIds: [...missingTxns] },
+        scope
+      ).catch(() => []);
+      extra.forEach(indexDecision);
     }
 
     const activityList = [];
@@ -159,7 +179,7 @@ export class ObservabilityService {
       } = rawEvent;
 
       const dec = decisionItem?.decision || {};
-      const action = details.action || details.recommendedAction || details.proposedAction || dec.finalAction || dec.recommendedAction || 'attempt_recovery';
+      const action = details.action || details.toolName || details.recommendedAction || details.proposedAction || dec.finalAction || dec.recommendedAction || null;
       const policyDecision = details.policyDecision || details.guardrailResult || dec.guardrailResult || 'ALLOW';
 
       let eventType = 'processing';
@@ -209,6 +229,7 @@ export class ObservabilityService {
           break;
 
         case 'pending_review':
+        case 'review_queued':
         case 'escalated':
           eventType = 'pending_review';
           status = 'review';
@@ -249,15 +270,30 @@ export class ObservabilityService {
           break;
 
         case 'recovery_blocked':
+        case 'blocked':
           eventType = 'recovery_blocked';
           status = 'blocked';
           summary = 'Case blocked by safety guardrail or fraud rule.';
+          break;
+
+        case 'recovery_attempt_failed':
+          // One retry attempt failed; the case itself stays open.
+          eventType = 'retry_failed';
+          status = 'failed';
+          summary = 'A recovery attempt failed; the case remains open.';
           break;
 
         case 'recovery_failed':
           eventType = 'recovery_failed';
           status = 'failed';
           summary = 'Recovery attempt failed or exhausted.';
+          break;
+
+        case 'review_superseded':
+          // A stale review closed because another case already settled the payment.
+          eventType = 'review_superseded';
+          status = 'processing';
+          summary = 'Review closed without action: the payment was already settled by another case.';
           break;
 
         default:
@@ -267,7 +303,9 @@ export class ObservabilityService {
       }
 
       return {
-        caseId: caseId || dec.id || transactionId,
+        // null when the case can't be resolved: the feed shows the event
+        // without a link instead of linking a transaction id as a case.
+        caseId: caseId || dec.id || null,
         transactionId,
         eventType,
         status,
@@ -279,10 +317,12 @@ export class ObservabilityService {
     };
 
     // Process messages table entries
+    const casesWithMessages = new Set();
     for (const msg of recentMsgs) {
       const details = msg.details || {};
-      const decItem = txnToDecMap.get(msg.transactionId) || (details.caseId ? decisionMap.get(details.caseId) : null);
-      const caseId = details.caseId || decItem?.decision?.id || msg.transactionId;
+      const decItem = (details.caseId ? decisionMap.get(details.caseId) : null) || txnToDecMap.get(msg.transactionId) || null;
+      const caseId = details.caseId || decItem?.decision?.id || null;
+      if (caseId) casesWithMessages.add(caseId);
       const key = `${caseId}_${msg.eventTaken}_${msg.createdAt?.valueOf?.() || msg.createdAt}`;
 
       if (!seenEventKeys.has(key)) {
@@ -300,10 +340,11 @@ export class ObservabilityService {
       }
     }
 
-    // Process decisions to ensure recent decisions with or without messages show up
+    // Decisions that left no audit messages (e.g. seeded data) still appear,
+    // as one summary event. Cases with real messages are already covered.
     for (const item of recentDecisions) {
       const { decision: dec, transaction: txn } = item;
-      if (!dec) continue;
+      if (!dec || casesWithMessages.has(dec.id)) continue;
 
       let currentType = 'analysis_completed';
       if (dec.status === 'pending_review' || dec.guardrailResult === 'REQUIRE_APPROVAL') {
@@ -339,7 +380,23 @@ export class ObservabilityService {
     // Sort descending by timestamp
     activityList.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
-    return activityList.slice(0, rawLimit);
+    // The orchestrator, the tools and outcome reconciliation each record the
+    // same step, so one case can carry two or three copies of an event. Keep
+    // the newest per case and step. A reconciliation "blocked" that follows a
+    // reviewer's rejection is the rejection itself, not a policy block.
+    const rejectedCases = new Set(
+      activityList.filter((e) => e.eventType === 'human_rejected' && e.caseId).map((e) => e.caseId)
+    );
+    const seenSteps = new Set();
+    const deduped = activityList.filter((event) => {
+      if (event.eventType === 'recovery_blocked' && rejectedCases.has(event.caseId)) return false;
+      const stepKey = `${event.caseId || event.transactionId}|${event.eventType}`;
+      if (seenSteps.has(stepKey)) return false;
+      seenSteps.add(stepKey);
+      return true;
+    });
+
+    return deduped.slice(0, rawLimit);
   }
 
   /**
@@ -372,6 +429,7 @@ export class ObservabilityService {
       const actions = await getActionsByDecisionId(caseId).catch(() => []);
       const overrides = await getOverridesByDecisionId(caseId).catch(() => []);
       const messages = await getMessagesByTransactionId(transaction.id).catch(() => []);
+      const scheduledJob = await getScheduledRetryForDecision(caseId).catch(() => null);
 
       const lineage = analystData.lineage || {
         caseId: decision.id,
@@ -436,6 +494,25 @@ export class ObservabilityService {
         evaluatedAt: analystData.evaluatedAt,
       },
       humanReview: analystData.humanReview || null,
+      // Feature #15: set when the final execution gate refused an action the policy had allowed.
+      executionGate: analystData.executionGate || null,
+      // Feature #19: the delayed retry this case scheduled, and what happened when it came due.
+      scheduledRetry: scheduledJob ? {
+        jobId: scheduledJob.id,
+        status: scheduledJob.job_status,
+        dueAt: scheduledJob.scheduled_for,
+        attempts: scheduledJob.job_attempts,
+        finishedAt: scheduledJob.job_finished_at,
+        lastError: scheduledJob.job_last_error,
+        reason: scheduledJob.job_result?.reason || null,
+        retryDecisionId: scheduledJob.job_result?.retryDecisionId || null,
+        ruleId: scheduledJob.job_result?.ruleId || null,
+        cooldownDeferrals: scheduledJob.job_result?.cooldownDeferrals || 0,
+      } : null,
+      // Feature #19: set when this case is the execution of another case's scheduled retry.
+      scheduledRetryOf: lineage.scheduledRetryJobId
+        ? { jobId: lineage.scheduledRetryJobId, originalCaseId: lineage.scheduledRetryOriginalCaseId || null, dueAt: lineage.scheduledRetryDueAt || null }
+        : null,
       execution: analystData.execution || (actions.length > 0 ? {
         toolName: actions[0].toolName,
         status: actions[0].status,

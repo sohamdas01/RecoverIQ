@@ -50,6 +50,7 @@ export async function executeSendRecoveryMessage(params) {
     eventTaken: 'recovery_link_sent',
     channel,
     details: {
+      action: 'send_recovery_message',
       recipient: customer.email,
       recoveryUrl,
       expiresAt: expiresAt.toISOString(),

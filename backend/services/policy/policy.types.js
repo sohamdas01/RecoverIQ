@@ -18,6 +18,9 @@ export const RULE_IDS = {
   FRAUD_BLOCK: 'RULE_FRAUD_BLOCK',
   UNSUPPORTED_ACTION: 'RULE_UNSUPPORTED_ACTION',
   INVALID_STATE: 'RULE_INVALID_STATE',
+  MERCHANT_KILL_SWITCH: 'RULE_MERCHANT_KILL_SWITCH',
+  RETRY_COOLDOWN: 'RULE_RETRY_COOLDOWN',
+  RECOVERY_CONTROLS_UNAVAILABLE: 'RULE_RECOVERY_CONTROLS_UNAVAILABLE',
 
   // REQUIRE_APPROVAL rules (Medium precedence)
   MAX_AMOUNT_CEILING: 'RULE_MAX_AMOUNT_CEILING',
@@ -36,6 +39,14 @@ export const SUPPORTED_ACTIONS = [
   'escalate_to_human',
   'log_outcome',
 ];
+
+// Feature #15. Actions that move money or contact the customer without a person in the loop:
+// blocked while a merchant's kill switch is on.
+export const AUTOMATED_RECOVERY_ACTIONS = Object.freeze(['attempt_recovery', 'schedule_retry', 'send_recovery_message']);
+// Still allowed while the kill switch is on.
+export const ALWAYS_ALLOWED_ACTIONS = Object.freeze(['escalate_to_human', 'log_outcome']);
+// Actions that are an actual payment attempt, and so subject to the retry cooldown.
+export const COOLDOWN_ACTIONS = Object.freeze(['attempt_recovery']);
 
 export const DECISION_PRECEDENCE = {
   [POLICY_DECISIONS.BLOCK]: 3,
