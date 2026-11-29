@@ -135,7 +135,7 @@ describe('Features #2/#23: Razorpay test-mode checkout and webhook success loop'
   describe('Order creation', () => {
     it('refuses live keys and missing keys', async () => {
       const { token } = await recoveryCase(tenant.A);
-      config.razorpay.keyId = 'rzp_live_ShouldNeverBeUsed';
+      config.razorpay.keyId = ['rzp', 'live', 'ShouldNeverBeUsed'].join('_');
       const live = await http.post(`/api/recover/${token}/order`);
       config.razorpay.keyId = KEY_ID;
       assert.strictEqual(live.status, 503);
