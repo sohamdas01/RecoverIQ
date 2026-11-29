@@ -14,6 +14,7 @@ import { createConsumer } from './kafka.client.js';
 import { logger } from '../services/logger/index.js';
 import { metrics } from '../services/metrics/index.js';
 import { withSpan } from '../services/observability/index.js';
+import { CONSUMERS, claimEvent, completeEvent, getProcessedEvent, markFailed } from '../db/queries/processed-events.queries.js';
 
 const replayLogger = logger.withComponent('replay_service');
 
@@ -130,23 +131,37 @@ export async function replayDlqEvent(dlqEventId, options = {}) {
       throw notFoundError;
     }
 
-  // 2. Prevent duplicate replay (Idempotency)
+  // 2. Prevent duplicate replay (Idempotency). Source of truth: the durable 'dlq_replay' ledger row
+  //    (one per DLQ record). Redis / in-memory history are consulted only if the database is unreachable.
   let alreadyReplayed = false;
   let previousReplayMeta = null;
 
+  let ledgerReadable = true;
   try {
-    if (redis && redis.status === 'ready') {
-      const history = await redis.get(`replay:completed:${dlqEventId}`);
-      if (history) {
-        alreadyReplayed = true;
-        previousReplayMeta = JSON.parse(history);
-      }
+    const row = await getProcessedEvent(CONSUMERS.DLQ_REPLAY, dlqEventId);
+    if (row && (row.status === 'completed' || row.status === 'processing')) {
+      alreadyReplayed = true;
+      previousReplayMeta = { ...(row.result || {}), replayedAt: row.result?.replayedAt || row.completed_at, status: row.status };
     }
-  } catch (_) {}
+  } catch (ledgerErr) {
+    ledgerReadable = false;
+    replayLogger.warn('replay_ledger_unavailable', { dlqEventId, error: ledgerErr.message });
+  }
 
-  if (!alreadyReplayed && memoryReplayHistory.has(dlqEventId)) {
-    alreadyReplayed = true;
-    previousReplayMeta = memoryReplayHistory.get(dlqEventId);
+  if (!ledgerReadable) {
+    try {
+      if (redis && redis.status === 'ready') {
+        const history = await redis.get(`replay:completed:${dlqEventId}`);
+        if (history) {
+          alreadyReplayed = true;
+          previousReplayMeta = JSON.parse(history);
+        }
+      }
+    } catch (_) {}
+    if (!alreadyReplayed && memoryReplayHistory.has(dlqEventId)) {
+      alreadyReplayed = true;
+      previousReplayMeta = memoryReplayHistory.get(dlqEventId);
+    }
   }
 
   if (alreadyReplayed && !options.force) {
@@ -194,6 +209,31 @@ export async function replayDlqEvent(dlqEventId, options = {}) {
   const originalEventId = dlqRecord.originalEventId || parsedPayload.eventId || dlqRecord.eventId;
   const replayedAt = new Date().toISOString();
 
+  // 5b. A replay is for events that did NOT take effect. If the consumer's ledger shows the original
+  //     event as completed, replaying it would apply it twice: refuse unless the operator forces it
+  //     (forced replays are still recorded and still pass every payment-safety rule downstream).
+  const targetConsumer = isPaymentTopic ? CONSUMERS.RECOVERY_PIPELINE : CONSUMERS.OUTCOME_RECONCILER;
+  const originalLedger = originalEventId ? await getProcessedEvent(targetConsumer, originalEventId).catch(() => null) : null;
+  if (originalLedger?.status === 'completed' && !options.force) {
+    const doneError = new Error(
+      `Original event ${originalEventId} was already processed successfully by ${targetConsumer} at ${originalLedger.completed_at?.toISOString?.() || originalLedger.completed_at}; replaying it would apply it twice. Use force to override.`
+    );
+    doneError.statusCode = 409;
+    doneError.code = 'ORIGINAL_ALREADY_PROCESSED';
+    throw doneError;
+  }
+  // An original parked for reconciliation left an external action (e.g. a payment attempt) whose result
+  // is unknown. Replaying it would run the pipeline, and possibly the payment, again: a human must
+  // reconcile it first (force still overrides, and is recorded).
+  if (originalLedger?.status === 'reconciliation_required' && !options.force) {
+    const parkedError = new Error(
+      `Original event ${originalEventId} is awaiting manual reconciliation (${originalLedger.result?.reconciliation?.reason || 'unknown external action result'}); it cannot be replayed until it is reconciled. Use force to override.`
+    );
+    parkedError.statusCode = 409;
+    parkedError.code = 'ORIGINAL_REQUIRES_RECONCILIATION';
+    throw parkedError;
+  }
+
   const replayedPayload = {
     ...parsedPayload,
     eventId: newReplayEventId,
@@ -238,12 +278,35 @@ export async function replayDlqEvent(dlqEventId, options = {}) {
     };
   }
 
+  // 6b. Durable, exclusive claim on this DLQ record's replay (concurrent requests cannot both publish).
+  const replayClaim = await claimEvent({
+    consumer: CONSUMERS.DLQ_REPLAY,
+    eventId: dlqEventId,
+    topic: originalTopic,
+    transactionId: replayedPayload.transactionId || null,
+    originalEventId,
+    replayedFromDlqId: dlqEventId,
+    leaseSeconds: 120,
+    force: options.force === true,
+  });
+  if (!replayClaim.claimed) {
+    const conflictError = new Error(`DLQ event ${dlqEventId} has already been replayed or is being replayed (${replayClaim.row?.status}).`);
+    conflictError.statusCode = 409;
+    conflictError.previousReplay = replayClaim.row?.result || null;
+    throw conflictError;
+  }
+
   // 7. Publish Replayed Event to its target Kafka Topic
   let publishResult = null;
-  if (isPaymentTopic) {
-    publishResult = await publishPaymentEvent(replayedPayload);
-  } else if (isOutcomeTopic) {
-    publishResult = await publishOutcomeEvent(replayedPayload);
+  try {
+    if (isPaymentTopic) {
+      publishResult = await publishPaymentEvent(replayedPayload);
+    } else if (isOutcomeTopic) {
+      publishResult = await publishOutcomeEvent(replayedPayload);
+    }
+  } catch (publishErr) {
+    await markFailed({ consumer: CONSUMERS.DLQ_REPLAY, eventId: dlqEventId, result: { lastError: publishErr.message, failedAt: new Date().toISOString() } }).catch(() => {});
+    throw publishErr;
   }
 
   // 8. Record Replay History for Duplicate Prevention & Audit
@@ -256,7 +319,16 @@ export async function replayDlqEvent(dlqEventId, options = {}) {
     replayedAt,
     replayedBy,
     status: 'success',
+    forced: options.force === true,
+    replayCount: replayClaim.row.attempts,
   };
+
+  await completeEvent({
+    consumer: CONSUMERS.DLQ_REPLAY,
+    eventId: dlqEventId,
+    transactionId: replayedPayload.transactionId || null,
+    result: replayRecord,
+  });
 
   try {
     if (redis && redis.status === 'ready') {
@@ -287,6 +359,8 @@ export async function replayDlqEvent(dlqEventId, options = {}) {
             replayedAt,
             replayedBy,
             status: 'replayed',
+            forced: options.force === true,
+            replayCount: replayClaim.row.attempts,
             publishResult,
           },
         });

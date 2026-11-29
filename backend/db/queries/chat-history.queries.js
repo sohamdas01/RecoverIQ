@@ -7,10 +7,14 @@ export async function addChatMessage(data) {
     sessionId: data.sessionId,
     role: data.role,
     content: data.content,
+    ...(data.createdAt ? { createdAt: data.createdAt } : {}),
   }).returning();
   return msg;
 }
 
+/**
+ * The most recent `limit` messages of one session, oldest first.
+ */
 export async function getChatHistoryBySession(sessionId, limit = 20) {
   const messages = await db
     .select()
@@ -19,4 +23,9 @@ export async function getChatHistoryBySession(sessionId, limit = 20) {
     .orderBy(desc(chatHistory.createdAt))
     .limit(limit);
   return messages.reverse();
+}
+
+export async function deleteChatHistoryBySession(sessionId) {
+  const deleted = await db.delete(chatHistory).where(eq(chatHistory.sessionId, sessionId)).returning({ id: chatHistory.id });
+  return deleted.length;
 }

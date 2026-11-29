@@ -12,6 +12,7 @@ export async function executeEscalateToHuman(params) {
     eventTaken: 'escalated',
     channel: 'internal_ticketing',
     details: {
+      action: 'escalate_to_human',
       ticketId,
       reason: params.reason,
       priority,

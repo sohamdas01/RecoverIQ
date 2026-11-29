@@ -103,6 +103,8 @@ export class PolicyEngine {
 
     const appliedRules = triggeredRules.map((r) => r.id);
     const reasons = triggeredRules.map((r) => r.reason);
+    // Feature #15: when the retry cooldown is what blocks, say when the payment becomes eligible.
+    const cooldownRule = triggeredBlock.find((r) => r.id === RULE_IDS.RETRY_COOLDOWN);
 
     return {
       decision: finalDecision,
@@ -110,6 +112,9 @@ export class PolicyEngine {
       appliedRules,
       reasons,
       reason: primaryRule.reason,
+      blockingRules: triggeredBlock.map((r) => r.id),
+      ruleDetails: primaryRule.details || {},
+      nextEligibleAt: cooldownRule?.details?.nextEligibleAt || null,
       evaluatedAt,
       policyVersion: POLICY_VERSION,
       metadata: {
@@ -155,6 +160,7 @@ export class PolicyEngine {
         humanApproval: raw.humanApproval === true || raw.merchantApproved === true,
         merchantApproved: raw.merchantApproved === true || raw.humanApproval === true,
         humanReview: raw.humanReview || null,
+        recoveryControls: raw.recoveryControls || null,
         metadata: raw.metadata || {},
       };
     }
@@ -186,6 +192,7 @@ export class PolicyEngine {
       humanApproval: raw.humanApproval === true || raw.merchantApproved === true,
       merchantApproved: raw.merchantApproved === true || raw.humanApproval === true,
       humanReview: raw.humanReview || null,
+      recoveryControls: raw.recoveryControls || null,
       metadata: raw.metadata || {},
     };
   }

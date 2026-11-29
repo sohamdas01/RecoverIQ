@@ -143,6 +143,67 @@ export async function checkIdempotency(key, ttlSeconds = 86400) {
 }
 
 /**
+ * Fast-path idempotency markers (Redis, in-memory fallback). NOT the source of truth: a marker is
+ * written only AFTER PostgreSQL has durably recorded the event (processed_events), so a present
+ * marker always means "already done", and a missing / expired one just falls through to the database.
+ */
+export async function hasIdempotencyMarker(key) {
+  try {
+    if (isConnected) return (await redis.exists(key)) === 1;
+  } catch (e) {}
+  const expiry = memoryLocks.get(key);
+  return Boolean(expiry && expiry > Date.now());
+}
+
+export async function setIdempotencyMarker(key, ttlSeconds = 86400) {
+  try {
+    if (isConnected) {
+      await redis.set(key, '1', 'EX', ttlSeconds);
+      return;
+    }
+  } catch (e) {}
+  memoryLocks.set(key, Date.now() + ttlSeconds * 1000);
+}
+
+/** Removes a marker (what a TTL expiry does); used by tests to prove the database still deduplicates. */
+export async function forgetIdempotencyMarker(key) {
+  try {
+    if (isConnected) await redis.del(key);
+  } catch (e) {}
+  memoryLocks.delete(key);
+  memoryCache.delete(key);
+}
+
+/**
+ * Fast-path cache of a small JSON value (e.g. the summary of an already-accepted ingestion event).
+ * Like the markers above it is only a cache: written after the database commit, and a miss simply
+ * falls through to PostgreSQL. Returns null on a miss or any Redis problem.
+ */
+const memoryCache = new Map();
+export async function getCachedJson(key) {
+  try {
+    if (isConnected) {
+      const raw = await redis.get(key);
+      return raw ? JSON.parse(raw) : null;
+    }
+  } catch (e) {
+    return null;
+  }
+  const hit = memoryCache.get(key);
+  return hit && hit.expiresAt > Date.now() ? hit.value : null;
+}
+
+export async function setCachedJson(key, value, ttlSeconds = 86400) {
+  try {
+    if (isConnected) {
+      await redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+      return;
+    }
+  } catch (e) {}
+  memoryCache.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+}
+
+/**
  * Disconnect Redis client cleanly
  */
 export async function disconnectRedis() {

@@ -14,7 +14,7 @@ const ACTION_LABELS = {
   OFFER_ALTERNATIVE_GATEWAY: 'Offer alternative gateway',
 };
 
-const REASON_LABELS = {
+export const REASON_LABELS = {
   card_expired: 'Card expired',
   insufficient_funds: 'Insufficient funds',
   high_risk_fraud: 'Suspected fraud',
@@ -72,6 +72,45 @@ export function formatMoney(amount, currency = 'INR', { decimals = 0 } = {}) {
   }
 }
 
+// Exact amount, paise / cents shown only when present: the same rule Ask RecoverIQ uses
+// (backend/services/ask/analytics.service.js formatAmount; a backend test checks they agree), so
+// the dashboard and Ask RecoverIQ print identical figures.
+const amountFormatter = (value, currency) =>
+  new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : 'en-US', {
+    style: 'currency',
+    currency,
+    maximumFractionDigits: 2,
+    minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
+  });
+
+export function formatAmount(amount, currency = 'INR') {
+  const value = Number(amount) || 0;
+  try {
+    return amountFormatter(value, currency).format(value);
+  } catch {
+    return `${currency} ${value.toFixed(2)}`;
+  }
+}
+
+// formatAmount for a line that already shows the currency code next to the amount. Symbols stay
+// ("₹12,34,567.50", "$40", "CA$12"); where the locale has no symbol and would print the code
+// itself ("AED 33,120.25"), the code is left out so it is not shown twice ("33,120.25").
+// Grouping and decimals are exactly formatAmount's.
+export function formatAmountBesideCode(amount, currency = 'INR') {
+  const value = Number(amount) || 0;
+  try {
+    const parts = amountFormatter(value, currency).formatToParts(value);
+    const codeOnly = parts.some((p) => p.type === 'currency' && p.value === currency);
+    if (!codeOnly) return parts.map((p) => p.value).join('');
+    return parts
+      .filter((p) => p.type !== 'currency' && !(p.type === 'literal' && !p.value.trim()))
+      .map((p) => p.value)
+      .join('');
+  } catch {
+    return value.toFixed(2); // formatAmount's fallback is "<code> <value>"; the code is beside it
+  }
+}
+
 export function shortId(id, length = 8) {
   return id ? String(id).slice(0, length) : '—';
 }
@@ -123,10 +162,14 @@ export function scoreTone(score) {
   return 'stop';
 }
 
-// A case waits on a human only while its decision is still pending. Cases that
-// needed approval and were since approved, modified or rejected are not pending.
-export function isAwaitingReview(decision = {}) {
-  return decision.status === 'pending_review';
+const TERMINAL_TX = new Set(['recovered', 'abandoned']);
+
+// A case waits on a human only while its decision is still pending AND its
+// payment is still open. Cases that were approved, modified or rejected are not
+// pending, and neither is a stale case whose payment another case already
+// recovered (the backend refuses to act on those).
+export function isAwaitingReview(decision = {}, transaction = {}) {
+  return decision?.status === 'pending_review' && !TERMINAL_TX.has(transaction?.status);
 }
 
 // One plain-language outcome per case, combining the decision with what
@@ -137,6 +180,7 @@ export function deriveOutcome(decision = {}, transaction = {}) {
   const action = decision.finalAction || decision.recommendedAction;
 
   if (txStatus === 'recovered') return { key: 'recovered', label: 'Recovered', tone: 'signal' };
+  if (txStatus === 'abandoned') return { key: 'closed', label: 'Closed', tone: 'muted' };
   if (status === 'pending_review') return { key: 'review', label: 'Needs review', tone: 'hold' };
   if (status === 'blocked') return { key: 'blocked', label: 'Blocked', tone: 'stop' };
   if (status === 'failed') return { key: 'failed', label: 'Failed', tone: 'stop' };
@@ -147,4 +191,40 @@ export function deriveOutcome(decision = {}, transaction = {}) {
   if (action === 'send_recovery_message') return { key: 'progress', label: 'Link sent', tone: 'neutral' };
   if (action === 'schedule_retry') return { key: 'progress', label: 'Retry scheduled', tone: 'neutral' };
   return { key: 'progress', label: 'In progress', tone: 'neutral' };
+}
+
+// The one outcome classification every count uses: the Overview card, the Cases tabs and the
+// backend summary (backend/db/queries/dashboard.queries.js OUTCOME_GROUP_SQL, kept identical
+// and checked by a backend test). Each case lands in exactly one group.
+export const OUTCOME_GROUPS = ['recovered', 'progress', 'review', 'stopped', 'closed'];
+
+export function outcomeGroup(decision = {}, transaction = {}) {
+  const { key } = deriveOutcome(decision, transaction);
+  if (key === 'recovered' || key === 'review' || key === 'closed') return key;
+  if (key === 'blocked' || key === 'failed') return 'stopped';
+  // Escalated cases sit with the support team, link-sent and retry-scheduled cases are waiting
+  // on the customer or the scheduler: all in progress.
+  return 'progress';
+}
+
+// Search + policy filter used by the cases table. Counts shown next to the filters are taken
+// from exactly this matching set, so a number always equals the rows it stands for.
+export function filterCases(cases = [], { search = '', policy = 'ALL' } = {}) {
+  const q = search.trim().toLowerCase();
+  return cases.filter((item) => {
+    const dec = item.decision || {};
+    const txn = item.transaction || {};
+    const cust = item.customer || {};
+    if (policy !== 'ALL' && (dec.guardrailResult || '').toUpperCase() !== policy) return false;
+    if (!q) return true;
+    return [dec.id, txn.id, txn.failureReason, reasonLabel(txn.failureReason), cust.name, cust.email]
+      .filter(Boolean)
+      .some((field) => String(field).toLowerCase().includes(q));
+  });
+}
+
+export function countByOutcome(cases = []) {
+  const out = { all: cases.length, ...Object.fromEntries(OUTCOME_GROUPS.map((g) => [g, 0])) };
+  for (const item of cases) out[outcomeGroup(item.decision, item.transaction)] += 1;
+  return out;
 }

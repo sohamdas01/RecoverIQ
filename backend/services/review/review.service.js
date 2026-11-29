@@ -14,13 +14,14 @@
  */
 
 import crypto from 'crypto';
-import { getDecisionById, updateDecisionStatus } from '../../db/queries/decisions.queries.js';
+import { getDecisionById, supersedeStaleReviews, TERMINAL_TRANSACTION_STATUSES } from '../../db/queries/decisions.queries.js';
 import { getTransactionById, updateTransactionStatus } from '../../db/queries/transactions.queries.js';
 import { createOverride, getOverridesByDecisionId } from '../../db/queries/overrides.queries.js';
 import { createAction, updateActionResult, getActionsByDecisionId } from '../../db/queries/actions.queries.js';
 import { evaluatePolicy, POLICY_DECISIONS, SUPPORTED_ACTIONS } from '../policy/index.js';
 import { RecoveryExecutorClient } from '../agents/recovery-executor.client.js';
 import { executeTool } from '../tools/index.js';
+import { loadRecoveryControls, deferrableControlBlock } from '../policy/recovery-controls.js';
 import { acquireLock, releaseLock } from '../../redis/redis.client.js';
 import { publishOutcomeEvent } from '../../kafka/producer.js';
 import { EVENT_TYPES, OUTCOME_TYPES, classifyToolOutcome } from '../../kafka/schemas/events.schema.js';
@@ -42,6 +43,80 @@ export const REVIEW_STATUSES = {
 };
 
 export class ReviewService {
+  /**
+   * Feature #15. When a reviewer's approval is stopped only by the merchant kill switch or the retry
+   * cooldown, refuse it with 409 and leave the case pending, so it can be approved once recovery is
+   * resumed or the cooldown ends. The refusal is audited; nothing executes.
+   */
+  static async refuseIfDeferred(policyResult, ctx) {
+    const deferred = deferrableControlBlock(policyResult);
+    if (!deferred) return;
+    await ReviewService.refuse(deferred, ctx);
+  }
+
+  static async refuseIfGateBlocked(executionResult, ctx) {
+    if (!executionResult?.blocked) return;
+    // The payment was settled (e.g. by a sibling case) between our check and the tool's own
+    // re-check under its lock: nothing was charged; close this case instead of leaving it open.
+    if (executionResult.output?.alreadySettled) {
+      await ReviewService.refuseSettled({
+        transaction: ctx.transaction,
+        verb: ctx.reviewAction === 'MODIFY' ? 'Modification' : 'Approval',
+        status: executionResult.output.transactionStatus,
+      });
+    }
+    await ReviewService.refuse({
+      ruleId: executionResult.output?.ruleId,
+      reason: executionResult.output?.reason || executionResult.error,
+      nextEligibleAt: executionResult.output?.nextEligibleAt || null,
+    }, ctx);
+  }
+
+  static async refuse({ ruleId, reason, nextEligibleAt }, { decision, transaction, reviewAction, reviewerId, action }) {
+    await ObservabilityService.recordLifecycleEvent({
+      transactionId: transaction.id,
+      caseId: decision.id,
+      eventType: AUDIT_EVENT_TYPES.POLICY_EVALUATED,
+      details: {
+        policyDecision: POLICY_DECISIONS.BLOCK,
+        primaryRuleId: ruleId,
+        reviewAction,
+        reviewerId,
+        proposedAction: action,
+        refused: true,
+        reasons: [reason],
+        nextEligibleAt,
+      },
+    });
+    reviewLogger.warn('review_refused_by_recovery_control', { caseId: decision.id, ruleId, reviewAction, nextEligibleAt });
+
+    const err = new Error(reason);
+    err.statusCode = 409;
+    err.code = ruleId === 'RULE_RETRY_COOLDOWN' ? 'RETRY_COOLDOWN_ACTIVE'
+      : ruleId === 'RULE_MERCHANT_KILL_SWITCH' ? 'RECOVERY_PAUSED'
+        : 'RECOVERY_CONTROLS_UNAVAILABLE';
+    err.details = { ruleId, nextEligibleAt, caseStatus: 'pending_review' };
+    throw err;
+  }
+
+  /**
+   * Lifecycle rule for settled payments. A case still pending on a payment that is already
+   * recovered or abandoned can never run, so it is closed as 'superseded' (audited, never
+   * deleted) together with any other stale case on that payment, and the review is refused.
+   * Nothing executes, so the customer cannot be charged twice.
+   */
+  static async refuseSettled({ transaction, verb, status = transaction.status }) {
+    await supersedeStaleReviews(transaction.id, {
+      reason: `Payment already ${status} before this case was reviewed; ${verb.toLowerCase()} refused.`,
+    });
+    reviewLogger.warn('review_refused_payment_settled', { transactionId: transaction.id, transactionStatus: status, verb });
+    const err = new Error(`Transaction has already reached terminal status '${status}'. ${verb} blocked. This case was closed as superseded and nothing ran.`);
+    err.statusCode = 400;
+    err.code = 'TERMINAL_TRANSACTION_STATE';
+    err.details = { caseStatus: 'superseded', transactionStatus: status };
+    throw err;
+  }
+
   /**
    * Retrieves complete review context and audit history for a pending recovery case
    *
@@ -165,11 +240,8 @@ export class ReviewService {
         throw err;
       }
 
-      if (transaction.status === 'recovered' || transaction.status === 'abandoned') {
-        const err = new Error(`Transaction has already reached terminal status '${transaction.status}'. Approval blocked.`);
-        err.statusCode = 400;
-        err.code = 'TERMINAL_TRANSACTION_STATE';
-        throw err;
+      if (TERMINAL_TRANSACTION_STATUSES.includes(transaction.status)) {
+        await ReviewService.refuseSettled({ transaction, verb: 'Approval' });
       }
 
       const actionToExecute = decision.recommendedAction;
@@ -197,7 +269,12 @@ export class ReviewService {
         humanApproval: true,
         merchantApproved: true,
         metadata: transaction.metadata || {},
+        // Feature #15: persisted kill switch + cooldown. Human approval does not lift them.
+        recoveryControls: await loadRecoveryControls(transaction.id),
       });
+
+      // A pause or cooldown refuses the approval instead of closing the case as blocked.
+      await ReviewService.refuseIfDeferred(policyResult, { decision, transaction, reviewAction: 'APPROVE', reviewerId, action: actionToExecute });
 
       // 4. Branch on Policy Decision
       let executionResult = null;
@@ -225,13 +302,19 @@ export class ReviewService {
           transactionId: transaction.id,
           amount: parseFloat(transaction.amount),
           currency: transaction.currency,
+          actionId: actionRecord.id, // lets schedule_retry turn this action row into a durable job
         });
 
         await updateActionResult(
           actionRecord.id,
-          executionResult.success ? 'success' : 'failed',
+          // A gate refusal never ran the tool: 'skipped', not 'failed'.
+          executionResult.blocked ? 'skipped' : executionResult.success ? 'success' : 'failed',
           executionResult.output || {}
         );
+
+        // The execution gate re-checked the kill switch / cooldown and refused (e.g. a concurrent
+        // attempt claimed the cooldown first). Nothing ran; keep the case open for review.
+        await ReviewService.refuseIfGateBlocked(executionResult, { decision, transaction, reviewAction: 'APPROVE', reviewerId, action: actionToExecute });
 
         if (!executionResult.success) {
           outcomeEventType = EVENT_TYPES.RECOVERY_FAILED;
@@ -286,6 +369,10 @@ export class ReviewService {
           agentAnalystResponse: updatedAgentAnalyst,
         })
         .where(eq(decisions.id, decision.id));
+
+      // If this approval settled the payment, close every other case still waiting for review on
+      // it now, instead of waiting for the Kafka outcome consumer (which also does this).
+      await supersedeStaleReviews(transaction.id, { supersededBy: decision.id, reason: `Payment settled by approved case ${decision.id}.` });
 
       // 6. Publish Outcome Event to Kafka
       const outcomePayload = {
@@ -427,11 +514,8 @@ export class ReviewService {
         throw err;
       }
 
-      if (transaction.status === 'recovered' || transaction.status === 'abandoned') {
-        const err = new Error(`Transaction has already reached terminal status '${transaction.status}'. Modification blocked.`);
-        err.statusCode = 400;
-        err.code = 'TERMINAL_TRANSACTION_STATE';
-        throw err;
+      if (TERMINAL_TRANSACTION_STATUSES.includes(transaction.status)) {
+        await ReviewService.refuseSettled({ transaction, verb: 'Modification' });
       }
 
       const targetAction = modifiedAction || decision.recommendedAction;
@@ -468,7 +552,10 @@ export class ReviewService {
         humanApproval: true,
         merchantApproved: true,
         metadata: transaction.metadata || {},
+        recoveryControls: await loadRecoveryControls(transaction.id),
       });
+
+      await ReviewService.refuseIfDeferred(policyResult, { decision, transaction, reviewAction: 'MODIFY', reviewerId, action: targetAction });
 
       // 5. Branch on Policy Decision
       let executionResult = null;
@@ -496,13 +583,16 @@ export class ReviewService {
           transactionId: transaction.id,
           amount: parseFloat(transaction.amount),
           currency: transaction.currency,
+          actionId: actionRecord.id,
         });
 
         await updateActionResult(
           actionRecord.id,
-          executionResult.success ? 'success' : 'failed',
+          executionResult.blocked ? 'skipped' : executionResult.success ? 'success' : 'failed',
           executionResult.output || {}
         );
+
+        await ReviewService.refuseIfGateBlocked(executionResult, { decision, transaction, reviewAction: 'MODIFY', reviewerId, action: targetAction });
 
         if (!executionResult.success) {
           outcomeEventType = EVENT_TYPES.RECOVERY_FAILED;
@@ -559,6 +649,8 @@ export class ReviewService {
           agentAnalystResponse: updatedAgentAnalyst,
         })
         .where(eq(decisions.id, decision.id));
+
+      await supersedeStaleReviews(transaction.id, { supersededBy: decision.id, reason: `Payment settled by modified case ${decision.id}.` });
 
       // 7. Publish Outcome Event to Kafka
       const outcomePayload = {
@@ -701,11 +793,8 @@ export class ReviewService {
         throw err;
       }
 
-      if (transaction.status === 'recovered' || transaction.status === 'abandoned') {
-        const err = new Error(`Transaction has already reached terminal status '${transaction.status}'. Rejection blocked.`);
-        err.statusCode = 400;
-        err.code = 'TERMINAL_TRANSACTION_STATE';
-        throw err;
+      if (TERMINAL_TRANSACTION_STATUSES.includes(transaction.status)) {
+        await ReviewService.refuseSettled({ transaction, verb: 'Rejection' });
       }
 
       // Record Override

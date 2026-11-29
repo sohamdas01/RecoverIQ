@@ -12,6 +12,15 @@ export function parseLimit(value, defaultLimit = 50, maxLimit = 200) {
 }
 
 /**
+ * Parse an `offset` query parameter into a safe integer in [0, max]; garbage reads as 0.
+ */
+export function parseOffset(value, maxOffset = 100000) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.min(parsed, maxOffset);
+}
+
+/**
  * Scope options for service/query calls, taken only from the authenticated principal
  * (never from request params or body).
  */

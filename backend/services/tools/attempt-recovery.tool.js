@@ -1,5 +1,7 @@
 import { acquireLock, releaseLock } from '../../redis/redis.client.js';
-import { updateTransactionStatus } from '../../db/queries/transactions.queries.js';
+import { getTransactionById, updateTransactionStatus } from '../../db/queries/transactions.queries.js';
+
+const SETTLED = new Set(['recovered', 'abandoned']);
 
 export async function executeAttemptRecovery(params) {
   const lockKey = `lock:attempt_recovery:${params.transactionId}`;
@@ -14,6 +16,20 @@ export async function executeAttemptRecovery(params) {
   }
 
   try {
+    // Re-read the payment under the per-transaction lock, right before charging. Two cases on the
+    // same payment can both pass their earlier checks (e.g. two reviewers approving siblings); only
+    // the first may charge. A settled payment is never charged again.
+    const current = (await getTransactionById(params.transactionId))?.transaction;
+    if (current && SETTLED.has(current.status)) {
+      return {
+        success: false,
+        status: 'already_settled',
+        alreadySettled: true,
+        transactionStatus: current.status,
+        message: `Payment is already ${current.status}; no charge was attempted.`,
+      };
+    }
+
     console.log(`[Tool: attempt_recovery] Initiating retry for transaction: ${params.transactionId}`);
 
     const isMock = !process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID.includes('placeholder');
@@ -38,7 +54,7 @@ export async function executeAttemptRecovery(params) {
         success: true,
         status: 'recovered',
         message: gatewayMessage,
-        gatewayResponse: { code: 'PAYMENT_CAPTURED', retryAttempt: 1 },
+        gatewayResponse: { code: 'PAYMENT_CAPTURED', retryAttempt: 1, ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}) },
       };
     } else {
       await updateTransactionStatus(params.transactionId, 'failed', true);
@@ -46,7 +62,7 @@ export async function executeAttemptRecovery(params) {
         success: false,
         status: 'failed',
         message: gatewayMessage,
-        gatewayResponse: { code: 'BANK_DECLINED', retryAttempt: 1 },
+        gatewayResponse: { code: 'BANK_DECLINED', retryAttempt: 1, ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}) },
       };
     }
   } catch (error) {

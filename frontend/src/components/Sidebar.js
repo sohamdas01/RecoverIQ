@@ -4,6 +4,8 @@ import React from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/components/AuthProvider';
+import RecoveryControlCard from '@/components/RecoveryControlCard';
+import { SIDEBAR_ID, drawerPanelClass, drawerState } from '@/lib/drawer';
 
 const focusRing = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-signal';
 
@@ -27,7 +29,8 @@ function initials(email = '') {
   return ((parts[0]?.[0] || '') + (parts[1]?.[0] || parts[0]?.[1] || '')).toUpperCase();
 }
 
-export default function Sidebar({ isOpen, onClose }) {
+export default function Sidebar({ phase = 'closed', onClose, desktop = true }) {
+  const isOpen = phase === 'open';
   const pathname = usePathname();
   const router = useRouter();
   const { user, logout, isAdmin } = useAuth();
@@ -43,16 +46,26 @@ export default function Sidebar({ isOpen, onClose }) {
     ...(isAdmin ? [{ name: 'Simulator', href: '/simulate', exact: true, icon: 'simulator' }] : []),
   ];
 
+  const { showBackdrop, backdropClass, panel } = drawerState({ phase, desktop });
+
   return (
     <>
-      {isOpen && (
-        <div aria-hidden="true" onClick={onClose} className="fixed inset-0 z-40 bg-ink/80 backdrop-blur-sm lg:hidden" />
+      {/* Open: the dimmed backdrop (click closes). Closing: a transparent shield above the sliding
+          drawer, so clicks during the exit reach nothing; removed when the exit ends. */}
+      {showBackdrop && (
+        <div aria-hidden="true" onClick={onClose} className={`fixed inset-0 lg:hidden ${backdropClass}`} />
       )}
 
+      {/* Below lg it is a modal drawer: a labelled dialog while open; inert from the moment it
+          closes (no clicks or focus during the slide-out) and visibility:hidden once the slide
+          ends. From lg it is the permanent sidebar: never inert or modal (lib/drawer.js). */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-line bg-ink transition-transform duration-200 ease-in-out lg:translate-x-0 ${
-          isOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        id={SIDEBAR_ID}
+        inert={panel.inert}
+        role={panel.role}
+        aria-modal={panel['aria-modal']}
+        aria-label={panel['aria-label']}
+        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-line bg-ink duration-200 ease-in-out lg:translate-x-0 ${drawerPanelClass(isOpen)}`}
       >
         <div className="flex h-16 items-center justify-between px-6">
           <Link href="/" className={`flex items-center gap-2.5 rounded font-display text-2xl tracking-tight text-paper ${focusRing}`}>
@@ -100,13 +113,7 @@ export default function Sidebar({ isOpen, onClose }) {
         </nav>
 
         <div className="space-y-3 p-3">
-          <div className="rounded-xl border border-line px-3.5 py-3">
-            <p className="flex items-center gap-2 text-xs text-paper">
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-signal" />
-              Policy engine active
-            </p>
-            <p className="mt-1 text-[11px] leading-snug text-muted">Every action is checked before it runs.</p>
-          </div>
+          <RecoveryControlCard />
 
           {user && (
             <div className="flex items-center gap-3 rounded-xl px-2 py-2">

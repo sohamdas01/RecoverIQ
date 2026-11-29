@@ -1,9 +1,10 @@
 import { db } from '../index.js';
 import { transactions, customers, DEFAULT_MERCHANT_ID } from '../../../drizzle/schema.js';
-import { and, eq, desc } from 'drizzle-orm';
+import { and, eq, desc, sql } from 'drizzle-orm';
 
-export async function createTransaction(data) {
-  const [tx] = await db.insert(transactions).values({
+/** @param {Object} [executor] drizzle transaction to run in (defaults to the pool) */
+export async function createTransaction(data, executor = db) {
+  const [tx] = await executor.insert(transactions).values({
     merchantId: data.merchantId || DEFAULT_MERCHANT_ID,
     customerId: data.customerId,
     amount: Number(data.amount).toFixed(2),
@@ -39,20 +40,28 @@ export async function getTransactionById(id, { merchantId } = {}) {
   return tx || null;
 }
 
+/**
+ * Settled-payment rule, checked inside the UPDATE itself (no read-then-write window): 'recovered' is
+ * final, and 'abandoned' can only become 'recovered'. A refused change leaves the row untouched and
+ * returns it as it is, so a late or concurrent writer can never move a settled payment back.
+ */
 export async function updateTransactionStatus(id, status, incrementAttempt = false) {
-  const current = await db.select().from(transactions).where(eq(transactions.id, id)).limit(1);
-  if (!current.length) return null;
-
   const [updated] = await db
     .update(transactions)
     .set({
       status,
-      attemptCount: incrementAttempt ? current[0].attemptCount + 1 : current[0].attemptCount,
+      attemptCount: incrementAttempt ? sql`${transactions.attemptCount} + 1` : transactions.attemptCount,
       updatedAt: new Date(),
     })
-    .where(eq(transactions.id, id))
+    .where(and(
+      eq(transactions.id, id),
+      sql`NOT (${transactions.status} = 'recovered' AND ${status}::text <> 'recovered')`,
+      sql`NOT (${transactions.status} = 'abandoned' AND ${status}::text NOT IN ('recovered', 'abandoned'))`
+    ))
     .returning();
-  return updated;
+  if (updated) return updated;
+  const [current] = await db.select().from(transactions).where(eq(transactions.id, id)).limit(1);
+  return current || null;
 }
 
 export async function updateTransaction(id, updates) {

@@ -4,6 +4,7 @@
  * the same DB-backed authentication the API uses in production.
  */
 import crypto from 'crypto';
+import fs from 'fs';
 import { createMerchant, createMerchantUser } from '../../db/queries/merchants.queries.js';
 import { hashPassword } from '../../services/auth/password.js';
 import { AuthService } from '../../services/auth/auth.service.js';
@@ -21,7 +22,11 @@ async function testPasswordHash() {
 const uniq = () => crypto.randomBytes(4).toString('hex');
 
 export async function createTestMerchant(namePrefix = 'Test Merchant') {
-  return createMerchant({ name: `${namePrefix} ${uniq()}` });
+  const merchant = await createMerchant({ name: `${namePrefix} ${uniq()}` });
+  // Registered so test cleanup (test-tenant.setup.js, run-tests.mjs) touches only what this run created.
+  globalThis.__RECOVERIQ_TEST_MERCHANT_IDS__?.add(merchant.id);
+  if (process.env.RECOVERIQ_TEST_RUN_FILE) fs.appendFileSync(process.env.RECOVERIQ_TEST_RUN_FILE, `${merchant.id}\n`);
+  return merchant;
 }
 
 /**
@@ -40,8 +45,10 @@ export async function createTestUser({ merchantId, role = 'admin', email, status
 }
 
 /**
- * Convenience: a user (default role admin) in the seeded default merchant. Existing tests create
- * their cases through the query layer without naming a merchant, so those cases live in this tenant.
+ * Convenience: a user (default role admin) in the "default" merchant. Existing tests create their
+ * cases through the query layer without naming a merchant, so those cases live in this tenant.
+ * Under `npm test` DEFAULT_MERCHANT_ID is this process's throwaway test merchant (see
+ * test-tenant.setup.js), never the real Default Merchant.
  */
 export async function createDefaultMerchantUser(role = 'admin') {
   return createTestUser({ merchantId: DEFAULT_MERCHANT_ID, role });

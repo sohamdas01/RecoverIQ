@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import Link from 'next/link';
 import { simulatePurchase, simulateBatch, fetchDecisions, fetchCaseExplanation } from '@/lib/api';
 import AuthGuard from '@/components/AuthGuard';
 import Header from '@/components/Header';
+import RazorpayCheckoutSimulator from '@/components/simulate/RazorpayCheckoutSimulator';
 import { Badge, PolicyBadge } from '@/components/StatusBadge';
 import { actionLabel, formatMoney, humanize, methodLabel, reasonLabel, scoreTone, toScore } from '@/lib/format';
 
@@ -133,7 +134,8 @@ function Result({ result }) {
         <PolicyBadge decision={guardrail.decision} />
       </div>
 
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line sm:grid-cols-3">
+      {/* Two small tiles on top, the playbook (long names) across the full width below. */}
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line">
         <div className="bg-ink p-4">
           <dt className="text-xs text-muted">Recovery likelihood</dt>
           <dd className={`mt-2 font-display text-3xl leading-none ${toneText}`}>{score === null ? '—' : `${Math.round(score * 100)}%`}</dd>
@@ -142,11 +144,24 @@ function Result({ result }) {
           <dt className="text-xs text-muted">Agents chose</dt>
           <dd className="mt-2 text-sm text-paper">{actionLabel(decision.finalAction || decision.recommendedAction)}</dd>
         </div>
-        <div className="col-span-2 bg-ink p-4 sm:col-span-1">
+        <div className="col-span-2 bg-ink p-4">
           <dt className="text-xs text-muted">Playbook</dt>
-          <dd className="mt-2 truncate text-sm text-paper" title={playbook?.title}>
-            {playbook ? `${playbook.playbookId || playbook.id} · ${Math.round((playbook.similarityScore ?? playbook.similarity ?? 0) * 100)}% match` : '—'}
-          </dd>
+          {playbook ? (
+            <dd className="mt-2 text-sm text-paper">
+              <span className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-mono">{playbook.playbookId || playbook.id}</span>
+                {/* A missing or zero similarity means no score was recorded, not a 0% match. */}
+                {Number(playbook.similarityScore ?? playbook.similarity) > 0 && (
+                  <span className="text-xs text-muted">
+                    {Math.round(Number(playbook.similarityScore ?? playbook.similarity) * 100)}% match
+                  </span>
+                )}
+              </span>
+              {playbook.title && <span className="mt-1 block break-words leading-snug text-paper/85">{playbook.title}</span>}
+            </dd>
+          ) : (
+            <dd className="mt-2 text-sm text-paper">—</dd>
+          )}
         </div>
       </dl>
 
@@ -210,13 +225,21 @@ function SimulateContent() {
   const [batchLoading, setBatchLoading] = useState(false);
   const [batchNote, setBatchNote] = useState(null);
   const [activePreset, setActivePreset] = useState(null);
+  // Synchronous guards: a second click can arrive before React re-renders the disabled button.
+  // (The API layer also shares one request between identical concurrent calls.)
+  const submitting = useRef(false);
+  const batching = useRef(false);
 
   const handleSimulate = async (e) => {
     e?.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
     setLoading(true);
     setResult(null);
     setError(null);
     try {
+      // Retries of this same simulation (network errors, "Try again", or after a page reload) reuse
+      // its Idempotency-Key, so they resume it instead of creating another failed payment.
       const res = await simulatePurchase(formData);
       if (!res.success || !res.data?.transactionId) {
         throw new Error(res.error || res.data?.message || 'The event was not queued');
@@ -226,23 +249,35 @@ function SimulateContent() {
       if (!finished) {
         throw new Error('Event queued, but no decision arrived in time. Check the backend terminal.');
       }
-      setResult(toSimulationResult(res.data.transaction, finished));
+      // A resumed (duplicate) request returns ids only; the case carries the payment itself.
+      setResult(toSimulationResult(res.data.transaction || finished.item.transaction, finished));
     } catch (err) {
       setError(err.message || 'Simulation failed');
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };
 
   const handleBatch = async () => {
+    if (batching.current) return;
+    batching.current = true;
     setBatchLoading(true);
     setBatchNote(null);
     try {
       const res = await simulateBatch();
-      setBatchNote({ type: 'success', message: `Batch queued: ${res.processedCount ?? 'several'} scenarios. They appear on the overview as the agents finish.` });
+      if (res.success === false) throw new Error(res.error || 'The batch was not queued');
+      const repeated = res.duplicateCount && res.duplicateCount === res.processedCount;
+      setBatchNote({
+        type: 'success',
+        message: repeated
+          ? `Batch already queued: ${res.processedCount} scenarios. Nothing was sent twice.`
+          : `Batch queued: ${res.processedCount ?? 'several'} scenarios. They appear on the overview as the agents finish.`,
+      });
     } catch (err) {
       setBatchNote({ type: 'error', message: `Batch failed: ${err.message}` });
     } finally {
+      batching.current = false;
       setBatchLoading(false);
     }
   };
@@ -286,6 +321,7 @@ function SimulateContent() {
                 key={p.title}
                 type="button"
                 aria-pressed={active}
+                aria-label={`${p.title} scenario: ${formatMoney(p.data.amount, 'INR')} by ${methodLabel(p.data.paymentMethod)}. Expected: ${p.expect}`}
                 onClick={() => {
                   setActivePreset(p.title);
                   setFormData((prev) => ({ ...prev, ...p.data }));
@@ -394,6 +430,8 @@ function SimulateContent() {
           )}
         </section>
       </div>
+
+      <RazorpayCheckoutSimulator />
     </div>
   );
 }

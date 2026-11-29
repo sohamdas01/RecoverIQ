@@ -9,7 +9,8 @@
 
 import { ReviewService } from '../../services/review/index.js';
 import { ObservabilityService } from '../../services/observability/index.js';
-import { AskRecoverIQService } from '../../services/ask/ask.service.js';
+import { AskRecoverIQService, MAX_QUESTION_LENGTH } from '../../services/ask/ask.service.js';
+import { loadHistory, clearHistory, normalizeConversationId } from '../../services/ask/chat-memory.service.js';
 import { parseLimit, merchantScope } from '../utils/http.js';
 
 function sendServiceError(error, res, next) {
@@ -18,6 +19,8 @@ function sendServiceError(error, res, next) {
       success: false,
       code: error.code,
       message: error.message,
+      // e.g. { ruleId, nextEligibleAt } when a kill switch or retry cooldown refused a review
+      ...(error.details ? { details: error.details } : {}),
     });
   }
   return next(error);
@@ -159,24 +162,89 @@ export async function rejectRecoveryCase(req, res, next) {
  */
 export async function askRecoverIQ(req, res, next) {
   try {
-    const { question, caseId } = req.body || {};
+    const { question, caseId, conversationId } = req.body || {};
     if (!question || typeof question !== 'string' || question.trim().length === 0) {
       return res.status(400).json({
         success: false,
         message: 'Question is required and must be a non-empty string.',
       });
     }
+    if (question.length > MAX_QUESTION_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Question is too long (maximum ${MAX_QUESTION_LENGTH} characters).`,
+      });
+    }
+    if (caseId !== undefined && caseId !== null && typeof caseId !== 'string') {
+      return res.status(400).json({ success: false, message: 'caseId must be a string.' });
+    }
 
-    const result = await AskRecoverIQService.ask({
+    let conversation;
+    try {
+      conversation = normalizeConversationId(conversationId);
+    } catch (err) {
+      return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+
+    // Routed (analytics SQL vs decision-trail RAG) and remembered per merchant user.
+    const result = await AskRecoverIQService.converse({
       question: question.trim(),
-      caseId: caseId ? String(caseId).trim() : undefined,
+      caseId: caseId ? caseId.trim() : undefined,
+      conversationId: conversation,
       ...merchantScope(req),
+      userId: req.merchant.userId,
     });
 
     return res.status(200).json({
       success: true,
       data: result,
     });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function chatScope(req) {
+  return {
+    ...merchantScope(req),
+    userId: req.merchant.userId,
+    conversationId: normalizeConversationId(req.query.conversationId),
+  };
+}
+
+/**
+ * GET /api/admin/recovery-cases/ask/history?conversationId=default
+ * The caller's own saved conversation, oldest first.
+ */
+export async function getAskHistory(req, res, next) {
+  try {
+    let scope;
+    try {
+      scope = chatScope(req);
+    } catch (err) {
+      return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+    const messages = await loadHistory(scope, 100);
+    return res.status(200).json({ success: true, conversationId: scope.conversationId, count: messages.length, data: messages });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /api/admin/recovery-cases/ask/history/clear?conversationId=default
+ * Starts a fresh conversation by removing the caller's own saved messages.
+ */
+export async function clearAskHistory(req, res, next) {
+  try {
+    let scope;
+    try {
+      scope = chatScope(req);
+    } catch (err) {
+      return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+    const removed = await clearHistory(scope);
+    return res.status(200).json({ success: true, conversationId: scope.conversationId, removed });
   } catch (error) {
     next(error);
   }

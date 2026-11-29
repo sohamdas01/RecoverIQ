@@ -14,6 +14,8 @@ import recoveryRoutes from './api/routes/recovery.routes.js';
 import webhooksRoutes from './api/routes/webhooks.routes.js';
 import adminRoutes from './api/routes/admin-events.routes.js';
 import recoveryCasesRoutes from './api/routes/recovery-cases.routes.js';
+import merchantConfigRoutes from './api/routes/merchant-config.routes.js';
+import dashboardRoutes from './api/routes/dashboard.routes.js';
 import healthRoutes from './api/routes/health.routes.js';
 import metricsRoutes from './api/routes/metrics.routes.js';
 
@@ -70,6 +72,8 @@ export function createApp() {
   app.use('/api/recover', recoveryRoutes);
   app.use('/api/webhooks', webhooksRoutes);
   app.use('/api/admin/recovery-cases', recoveryCasesRoutes);
+  app.use('/api/merchant/config', merchantConfigRoutes);
+  app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/admin', adminRoutes);
 
   // Error Handling

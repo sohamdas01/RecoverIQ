@@ -12,10 +12,203 @@ import { logger } from '../logger/index.js';
 import { resolveScope } from '../auth/tenant-scope.js';
 import { ObservabilityService } from '../observability/observability.service.js';
 import { withSpan, injectTraceContext } from '../observability/tracing.service.js';
+import { routeQuestion, SUPPORTED_QUESTIONS_HELP } from './query-router.js';
+import { answerAnalyticsQuestion } from './analytics.service.js';
+import { loadHistory, saveUserTurn, saveAssistantTurn, normalizeConversationId } from './chat-memory.service.js';
+import { getDashboardSummary } from '../../db/queries/dashboard.queries.js';
+import { getLatestCaseByKind, getDecisionsByIdsOrTransactions } from '../../db/queries/decisions.queries.js';
 
 const askLogger = logger.withComponent('ask_recoveriq_service');
 
+const short = (id) => String(id || '').slice(0, 8);
+const utc = (t) => {
+  const d = t ? new Date(t) : null;
+  return d && !Number.isNaN(d.getTime()) ? `${d.toISOString().replace('T', ' ').slice(0, 19)} UTC` : 'an unrecorded time';
+};
+
+/**
+ * The primary rule (the one the decision is recorded under) and every other rule the policy engine
+ * triggered, each with its own recorded reason. appliedRules and reasons are written by the engine
+ * from the same triggered-rule list, so they line up index by index.
+ */
+export function splitPolicyRules(policy = {}) {
+  const applied = (Array.isArray(policy.appliedRules) ? policy.appliedRules : []).filter(Boolean);
+  const reasons = Array.isArray(policy.reasons) ? policy.reasons : [];
+  const primaryId = policy.primaryRuleId || applied[0] || null;
+  const aligned = applied.length > 0 && applied.length === reasons.length;
+  const reasonFor = (id) => (aligned ? reasons[applied.indexOf(id)] ?? null : null);
+  return {
+    primary: primaryId ? { ruleId: primaryId, reason: reasonFor(primaryId) || (applied.length <= 1 ? reasons[0] || null : null) } : null,
+    secondary: applied.filter((id) => id !== primaryId).map((id) => ({ ruleId: id, reason: reasonFor(id) })),
+  };
+}
+
+/**
+ * What happened to this case's PAYMENT around this case, from database records only: the original
+ * failure, which case/action recovered it, whether this case came from the same payment-failure
+ * event being processed again, whether this case made any payment attempt, and the payment's
+ * current status. Returns null when there is no recovery on record (nothing to add).
+ */
+export function buildPaymentHistory({ caseId, transaction = {}, timeline = [], lineage = {}, siblings = [], execution, subject }) {
+  const events = [...timeline].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const charged = events.find((m) => m.eventType === 'action_executed' && m.details?.toolName === 'attempt_recovery' &&
+    m.details?.success === true && m.details?.output?.status === 'recovered');
+  const resolved = events.find((m) => m.eventType === 'resolved');
+  const recovery = charged || resolved;
+  if (!recovery) return null;
+
+  const recoveredBy = recovery.details?.caseId || resolved?.details?.caseId || null;
+  if (recoveredBy === caseId) return null; // this case is the one that recovered the payment
+  const via = charged ? 'attempt_recovery (payment captured)' : (recovery.details?.razorpayPaymentId ? 'Razorpay checkout payment' : 'a recovered outcome');
+  const recoveringCase = siblings.find((s) => s.id === recoveredBy);
+  const sameEvent = lineage.originalEventId && recoveringCase?.lineage?.originalEventId === lineage.originalEventId;
+  const amount = formatAmount(parseFloat(transaction.amount || 0) || 0, transaction.currency || 'INR');
+
+  const parts = [
+    `The ${amount} payment first failed at ${utc(transaction.createdAt)} (${transaction.failureReason || 'reason not recorded'}, ${transaction.paymentMethod || 'method not recorded'}).`,
+    `It was recovered at ${utc(recovery.timestamp)} by ${recoveredBy ? `case ${short(recoveredBy)}` : 'an earlier case'} via ${via}.`,
+  ];
+  if (sameEvent) {
+    parts.push(`Case ${short(caseId)} was created later (${utc(siblings.find((s) => s.id === caseId)?.createdAt)}) because the same payment-failure event ${short(lineage.originalEventId)} was processed a second time: a duplicate delivery of the failure that case ${short(recoveredBy)} had already recovered.`);
+  } else {
+    parts.push(`Case ${short(caseId)} was created after that recovery.`);
+  }
+  if (execution && execution.status !== 'success') {
+    parts.push(`No payment attempt was made for case ${short(caseId)} (its ${execution.toolName || 'recovery'} action was ${execution.status}).`);
+  } else if (!execution) {
+    parts.push(`No payment attempt is recorded for case ${short(caseId)}.`);
+  }
+  const status = transaction.status;
+  if (status && status !== 'recovered') {
+    const md = transaction.metadata || {};
+    const writer = md.lastOutcomeEventId ? events.find((m) => m.details?.outcomeEventId === md.lastOutcomeEventId && m.eventType !== 'resolved') : null;
+    parts.push(`The payment record currently shows status '${status}', which conflicts with the recovery above` +
+      (writer ? `; it was last written at ${utc(writer.timestamp)} by the reconciliation of outcome ${short(md.lastOutcomeEventId)} (${writer.details?.eventType || md.lastOutcomeType || 'outcome'}, ${writer.details?.outcome || 'unknown'})${writer.details?.caseId ? ` from case ${short(writer.details.caseId)}` : ''}.` : '.'));
+  }
+  return {
+    caseId,
+    stage: 'payment_history',
+    subject,
+    recoveredByCaseId: recoveredBy,
+    recoveredAt: recovery.timestamp,
+    duplicateOfEventId: sameEvent ? lineage.originalEventId : undefined,
+    transactionStatus: status,
+    detail: parts.join(' '),
+    timestamp: recovery.timestamp,
+  };
+}
+
+// Which case a question without a selected case is about: "why was the latest case blocked?"
+// means the newest blocked case in the merchant's complete dataset.
+const BLOCK_CUE = /\bblock(ed|s|ing)?\b/i;
+const HELD_CUE = /\b(approval|review|reviewer|held|hold)\b/i;
+export function caseKindForQuestion(question) {
+  if (BLOCK_CUE.test(question)) return 'blocked';
+  if (HELD_CUE.test(question)) return 'review';
+  return null;
+}
+const KIND_LABEL = { blocked: 'blocked', review: 'held for review' };
+const LATEST_LABEL = { blocked: 'The latest blocked case', review: 'The latest case held for review' };
+
+function formatAmount(amount, currency = 'INR') {
+  try {
+    return new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : 'en-US', {
+      style: 'currency',
+      currency,
+      maximumFractionDigits: 0,
+    }).format(amount);
+  } catch {
+    return `${currency} ${Math.round(amount)}`;
+  }
+}
+
+// "₹75,000 from Devika Nair (case 1a2b3c4d)": names a case the way the dashboard does.
+function describeCase(item) {
+  const txn = item.transaction || {};
+  const who = item.customer?.name ? ` from ${item.customer.name}` : '';
+  return `${formatAmount(parseFloat(txn.amount || 0) || 0, txn.currency || 'INR')}${who} (case ${String(item.decision?.id || '').slice(0, 8)})`;
+}
+
+// How many earlier messages the router sees when resolving a follow-up question.
+const ROUTING_HISTORY_MESSAGES = 10;
+export const MAX_QUESTION_LENGTH = 1000;
+
 export class AskRecoverIQService {
+  /**
+   * One conversational turn: route the question, answer it from the right source, and remember
+   * both sides of the exchange for this merchant user.
+   *
+   *  - analytics   -> fixed read-only SQL over the caller's own payments (analytics.service.js)
+   *  - explanatory -> the existing decision-trail + RAG pipeline (ask())
+   *  - unsupported -> guidance, never a guessed answer
+   *
+   * Memory failures never block an answer: a turn that cannot be saved is still answered.
+   *
+   * @param {{ question: string, caseId?: string, conversationId?: string, merchantId: string, userId: string }} input
+   */
+  static async converse({ question, caseId, conversationId, merchantId, userId }) {
+    const scope = resolveScope({ merchantId });
+    const memoryScope = { merchantId: scope.merchantId, userId, conversationId };
+    const conversation = normalizeConversationId(conversationId);
+    const q = String(question || '').trim();
+
+    let history = [];
+    try {
+      history = await loadHistory(memoryScope, ROUTING_HISTORY_MESSAGES);
+    } catch (err) {
+      askLogger.warn('ask_history_load_failed', { error: err.message });
+    }
+
+    const routed = routeQuestion({ question: q, caseId: caseId || null, history });
+    askLogger.info('ask_routed', { route: routed.route, metric: routed.metric || null, usedHistory: routed.usedHistory });
+
+    try {
+      await saveUserTurn(memoryScope, { text: q, caseId });
+    } catch (err) {
+      askLogger.warn('ask_history_save_failed', { role: 'user', error: err.message });
+    }
+
+    let result;
+    if (routed.route === 'analytics') {
+      result = await answerAnalyticsQuestion({ metric: routed.metric, period: routed.period, merchantId: scope.merchantId });
+    } else if (routed.route === 'explanatory') {
+      result = await AskRecoverIQService.ask({ question: routed.effectiveQuestion, caseId: routed.caseId || undefined, merchantId: scope.merchantId });
+    } else {
+      result = { answer: SUPPORTED_QUESTIONS_HELP, evidence: [], isGrounded: false };
+    }
+
+    // The case this answer was about, so a follow-up like "why was it blocked?" can find it.
+    const focusCaseId = routed.caseId
+      || (routed.route === 'explanatory' && result.isGrounded ? (result.evidence || []).find((e) => e.caseId)?.caseId : null)
+      || null;
+
+    try {
+      await saveAssistantTurn(memoryScope, {
+        text: result.answer,
+        caseId: focusCaseId,
+        route: routed.route,
+        metric: routed.metric,
+        period: routed.period,
+        evidence: result.evidence,
+        isGrounded: result.isGrounded,
+      });
+    } catch (err) {
+      askLogger.warn('ask_history_save_failed', { role: 'assistant', error: err.message });
+    }
+
+    return {
+      answer: result.answer,
+      evidence: result.evidence || [],
+      isGrounded: result.isGrounded,
+      route: routed.route,
+      metric: routed.metric || null,
+      period: routed.period ? routed.period.label : null,
+      caseId: focusCaseId,
+      usedHistory: routed.usedHistory,
+      conversationId: conversation,
+    };
+  }
+
   /**
    * Process a natural language question grounded in recovery audit evidence.
    *
@@ -39,6 +232,31 @@ export class AskRecoverIQService {
     const trimmedQuestion = question.trim();
     const timeoutMs = options.timeoutMs || 4000;
 
+    // No case selected but the question is about a blocked / held case: answer from that actual
+    // case's lineage (newest such case in the complete dataset), never from an aggregate summary.
+    let focus = null;
+    if (!caseId) {
+      const kind = caseKindForQuestion(trimmedQuestion);
+      if (kind) {
+        const latest = await getLatestCaseByKind(scope.merchantId ? { merchantId: scope.merchantId } : {}, kind).catch((err) => {
+          askLogger.warn('ask_latest_case_lookup_failed', { kind, error: err.message });
+          return undefined;
+        });
+        if (latest === null) {
+          return {
+            answer: `I could not find any case that was ${KIND_LABEL[kind]} in your records, so there is no decision to explain. ` +
+              'Pick a case under Scope to ask about a specific decision.',
+            evidence: [],
+            isGrounded: false,
+          };
+        }
+        if (latest) {
+          caseId = latest.decision.id;
+          focus = { kind, subject: describeCase(latest) };
+        }
+      }
+    }
+
     askLogger.info('ask_recoveriq_received', { question: trimmedQuestion, caseId });
 
     return withSpan('ask_recoveriq.answer', {
@@ -49,6 +267,21 @@ export class AskRecoverIQService {
     }, async (span) => {
       // 1. Gather Grounded Evidence
       const evidence = await AskRecoverIQService.gatherEvidence({ question: trimmedQuestion, caseId, merchantId: scope.merchantId, system });
+      if (focus && evidence.length) {
+        // Name the case in every policy-level item, and say how it was chosen.
+        for (const ev of evidence) {
+          if (ev.stage === '6_policy' || ev.stage === '6b_execution_gate' || ev.stage === '7_human_review') {
+            ev.subject = `${LATEST_LABEL[focus.kind]}, ${focus.subject}`;
+          }
+        }
+        evidence.unshift({
+          caseId,
+          stage: 'case_lookup',
+          subject: focus.subject,
+          detail: `No case was selected, so this answer uses the newest case that was ${KIND_LABEL[focus.kind]} across all your records: ${focus.subject}.`,
+          timestamp: new Date().toISOString(),
+        });
+      }
 
       if (evidence.length === 0) {
         return {
@@ -123,15 +356,20 @@ export class AskRecoverIQService {
 
       const {
         transaction = {},
+        customer = {},
         ml = {},
         agent1 = {},
         agent2 = {},
         policy = {},
         humanReview,
+        executionGate,
         execution,
         status,
         finalAction,
+        lineage = {},
+        timeline = [],
       } = explanation;
+      const subject = describeCase({ transaction, customer, decision: { id: caseId } });
 
       // 1. Payment received stage
       if (transaction.id) {
@@ -195,22 +433,50 @@ export class AskRecoverIQService {
       if (policy.decision) {
         const ruleId = policy.primaryRuleId || (policy.appliedRules && policy.appliedRules[0]) || 'GUARDRAIL_EVAL';
         const reasonStr = (policy.reasons && policy.reasons.join('; ')) || 'Evaluated safety rules';
+        // Primary and secondary rules are reported separately, each with its own reason, never merged.
+        const rules = splitPolicyRules({ ...policy, primaryRuleId: ruleId });
+        const separate = rules.primary?.reason && rules.secondary.length > 0;
         evidence.push({
           caseId,
           stage: '6_policy',
           ruleId,
           policyDecision: policy.decision,
-          detail: `Policy Engine decision: ${policy.decision}. Rule: ${ruleId}. Details: ${reasonStr}`,
+          subject,
+          primaryRule: rules.primary || undefined,
+          secondaryRules: rules.secondary.length ? rules.secondary : undefined,
+          detail: separate
+            ? `Policy Engine decision for case ${String(caseId).slice(0, 8)}: ${policy.decision}. Primary rule: ${ruleId}: ${rules.primary.reason} ` +
+              rules.secondary.map((r) => `Secondary rule (also triggered, recorded separately): ${r.ruleId}: ${r.reason || 'no reason recorded'}`).join(' ')
+            : `Policy Engine decision for case ${String(caseId).slice(0, 8)}: ${policy.decision}. Rule: ${ruleId}. Details: ${reasonStr}`,
           timestamp: policy.evaluatedAt || transaction.createdAt,
         });
       }
 
-      // 7. Human Review
+      // 6b. Final execution gate (kill switch / retry cooldown) refused an action the policy allowed
+      if (executionGate) {
+        evidence.push({
+          caseId,
+          stage: '6b_execution_gate',
+          ruleId: executionGate.ruleId || 'EXECUTION_GATE',
+          policyDecision: 'BLOCK',
+          subject,
+          detail: `Final execution gate blocked case ${String(caseId).slice(0, 8)} under rule ${executionGate.ruleId || 'EXECUTION_GATE'}: ${executionGate.reason || 'recovery controls refused the action'}.`,
+          timestamp: executionGate.refusedAt || executionGate.at || transaction.createdAt,
+        });
+      }
+
+      // 7. Human Review (fields as stored by review.service.js)
       if (humanReview) {
+        const after = humanReview.policyAfter || null;
         evidence.push({
           caseId,
           stage: '7_human_review',
-          detail: `Human-in-the-Loop review status: ${humanReview.status || 'reviewed'}. Reviewer: ${humanReview.reviewerId || 'merchant_admin'}. Notes: ${humanReview.notes || 'None'}.`,
+          ruleId: humanReview.ruleIdAfter || undefined,
+          policyDecision: after || undefined,
+          subject,
+          detail: `Reviewer ${humanReview.reviewerId || 'merchant_admin'} chose ${humanReview.reviewAction || 'a review action'} on case ${String(caseId).slice(0, 8)}` +
+            `${after ? `; policy re-evaluation after review: ${after}${humanReview.ruleIdAfter ? ` (rule ${humanReview.ruleIdAfter})` : ''}` : ''}` +
+            `${(humanReview.reasonsAfter || []).length ? `, ${humanReview.reasonsAfter.join('; ')}` : ''}. Notes: ${humanReview.reasoning || humanReview.notes || 'None'}.`,
           timestamp: humanReview.reviewedAt || transaction.createdAt,
         });
       }
@@ -233,45 +499,46 @@ export class AskRecoverIQService {
         timestamp: transaction.createdAt,
       });
 
+      // 10. The payment's own history around this case (which case recovered it, duplicate event,
+      // current status). Sibling cases are read on the same merchant scope as the case itself.
+      const siblings = await getDecisionsByIdsOrTransactions({ transactionIds: [transaction.id] }, scope.merchantId ? { merchantId: scope.merchantId } : {})
+        .then((rows) => rows.map(({ decision }) => ({ id: decision.id, createdAt: decision.createdAt, lineage: decision.agentAnalystResponse?.lineage || {} })))
+        .catch(() => []);
+      const history = buildPaymentHistory({ caseId, transaction, timeline, lineage, siblings, execution, subject });
+      if (history) evidence.push(history);
+
     } else {
-      // Aggregate Telemetry Evidence Extraction
-      const recentActivity = await ObservabilityService.getRecentActivity(20, obsScope);
-      const recentDecisions = await ObservabilityService.getRecentDecisions(10, obsScope);
-
-      let totalRecovered = 0;
-      let blockedCount = 0;
-      let reviewCount = 0;
-      let completedCount = 0;
-
-      for (const item of recentDecisions) {
-        const dec = item.decision || {};
-        const txn = item.transaction || {};
-        const amt = parseFloat(txn.amount || 0);
-
-        if (txn.status === 'recovered') {
-          totalRecovered += amt;
-          completedCount++;
-        }
-        if (dec.status === 'blocked' || dec.guardrailResult === 'BLOCK') {
-          blockedCount++;
-        }
-        if (dec.status === 'pending_review' || dec.guardrailResult === 'REQUIRE_APPROVAL') {
-          reviewCount++;
-        }
+      // Aggregate evidence: the dashboard summary over the COMPLETE dataset (same figures the
+      // dashboard shows), never a recent window. Unavailable without a merchant scope.
+      if (scope.merchantId) {
+        const sum = await getDashboardSummary({ merchantId: scope.merchantId });
+        const perCurrency = sum.revenue.byCurrency
+          .map((r) => `${formatAmount(r.recoveredAmount, r.currency)} recovered from ${r.recoveredPayments} payments, ` +
+            `${formatAmount(r.openAmount, r.currency)} still at risk across ${r.openPayments} open payments`)
+          .join('; ') || 'no payments recorded';
+        evidence.push({
+          stage: 'aggregate_metrics',
+          source: 'dashboard_summary',
+          generatedAt: sum.generatedAt,
+          detail:
+            `Across all ${sum.cases.total} cases on ${sum.cases.uniquePayments} unique payments (complete dataset, generated ${sum.generatedAt}): ` +
+            `${perCurrency}${sum.revenue.byCurrency.length > 1 ? ' (currencies are not added together)' : ''}. ` +
+            `Recovery rate ${sum.recoveryRate.payments}% of payments. ${sum.blocked.cases} cases blocked on ${sum.blocked.payments} payments ` +
+            `(${sum.outcomes.stopped} cases blocked or failed on payments still open). ` +
+            `${sum.humanReview.cases.rate}% of cases went to human review (${sum.humanReview.cases.routed} of ${sum.cases.total}); ` +
+            `${sum.pendingReview.cases} cases awaiting human review on ${sum.pendingReview.payments} payments.`,
+          timestamp: sum.generatedAt,
+        });
       }
 
-      evidence.push({
-        stage: 'aggregate_metrics',
-        detail: `Aggregate summary across recent cases: ${recentDecisions.length} cases evaluated. Total recovered revenue: INR ${totalRecovered.toFixed(2)}. Completed recoveries: ${completedCount}. Blocked cases: ${blockedCount}. Cases pending approval: ${reviewCount}.`,
-        timestamp: new Date().toISOString(),
-      });
-
+      const recentActivity = await ObservabilityService.getRecentActivity(20, obsScope);
       for (const act of recentActivity.slice(0, 8)) {
+        if (!act.caseId) continue;
         evidence.push({
           caseId: act.caseId,
           stage: act.eventType,
           ruleId: act.policyDecision,
-          detail: `Case ${act.caseId}: ${act.summary || act.eventType} (action: ${act.action}, decision: ${act.policyDecision})`,
+          detail: `Case ${act.caseId.slice(0, 8)}: ${act.summary || act.eventType}${act.action ? ` (action: ${act.action})` : ''}`,
           timestamp: act.timestamp,
         });
       }
@@ -293,7 +560,18 @@ export class AskRecoverIQService {
 
     // Block reason query
     if (qLower.includes('block')) {
-      const blockEv = evidence.find((e) => e.stage === '6_policy' && (e.policyDecision === 'BLOCK' || (e.detail && e.detail.toLowerCase().includes('block'))));
+      // Only an actual BLOCK record (policy, execution gate or post-review policy) explains a block.
+      const blockEv = evidence.find((e) => e.policyDecision === 'BLOCK' && ['6_policy', '6b_execution_gate', '7_human_review'].includes(e.stage));
+      if (!blockEv) {
+        const pol = evidence.find((e) => e.stage === '6_policy');
+        if (pol) {
+          return {
+            answer: `${pol.subject ? `Case ${pol.subject}` : 'This case'} was not blocked: the Policy Engine decision was **${pol.policyDecision}** (rule ${pol.ruleId}). ${pol.detail}`,
+            evidence: [{ caseId: pol.caseId || caseId, stage: 'Policy Guardrail', ruleId: pol.ruleId, timestamp: pol.timestamp, detail: pol.detail }],
+            isGrounded: true,
+          };
+        }
+      }
       if (blockEv) {
         citations.push({
           caseId: blockEv.caseId || caseId,
@@ -302,8 +580,20 @@ export class AskRecoverIQService {
           timestamp: blockEv.timestamp,
           detail: blockEv.detail,
         });
+        const who = blockEv.subject ? (blockEv.subject.startsWith('The latest') ? `${blockEv.subject},` : `Case ${blockEv.subject}`) : 'This case';
+        const history = evidence.find((e) => e.stage === 'payment_history' && (!e.caseId || e.caseId === (blockEv.caseId || caseId)));
+        if (history) {
+          citations.push({ caseId: history.caseId, stage: 'Payment History', timestamp: history.timestamp, detail: history.detail });
+        }
+        let body;
+        if (blockEv.primaryRule?.reason && blockEv.secondaryRules?.length) {
+          body = `${who} was blocked by the Policy Engine under primary rule **${blockEv.primaryRule.ruleId}**: ${blockEv.primaryRule.reason}` +
+            blockEv.secondaryRules.map((r) => `\n\nSecondary rule, also triggered and recorded separately: **${r.ruleId}**: ${r.reason || 'no reason recorded'}`).join('');
+        } else {
+          body = `${who} was blocked by the Policy Engine under rule **${blockEv.ruleId || 'POLICY_BLOCK'}**. ${blockEv.detail}`;
+        }
         return {
-          answer: `This case was blocked by the Policy Engine under rule **${blockEv.ruleId || 'POLICY_BLOCK'}**. ${blockEv.detail}`,
+          answer: history ? `${body}\n\n${history.detail}` : body,
           evidence: citations,
           isGrounded: true,
         };
@@ -312,7 +602,7 @@ export class AskRecoverIQService {
 
     // Approval requirement query
     if (qLower.includes('approval') || qLower.includes('review')) {
-      const appEv = evidence.find((e) => e.stage === '6_policy' && (e.policyDecision === 'REQUIRE_APPROVAL' || (e.detail && e.detail.toLowerCase().includes('approval'))));
+      const appEv = evidence.find((e) => e.stage === '6_policy' && e.policyDecision === 'REQUIRE_APPROVAL');
       if (appEv) {
         citations.push({
           caseId: appEv.caseId || caseId,
@@ -321,8 +611,9 @@ export class AskRecoverIQService {
           timestamp: appEv.timestamp,
           detail: appEv.detail,
         });
+        const who = appEv.subject ? (appEv.subject.startsWith('The latest') ? `${appEv.subject},` : `Case ${appEv.subject}`) : 'This case';
         return {
-          answer: `This case required merchant approval because the Policy Engine evaluated rule **${appEv.ruleId || 'REQUIRE_APPROVAL'}**. ${appEv.detail}`,
+          answer: `${who} required merchant approval because the Policy Engine evaluated rule **${appEv.ruleId || 'REQUIRE_APPROVAL'}**. ${appEv.detail}`,
           evidence: citations,
           isGrounded: true,
         };
@@ -340,7 +631,10 @@ export class AskRecoverIQService {
           detail: a1Ev.detail,
         });
         return {
-          answer: `Agent 1 (Recovery Analyst) recommended action **${a1Ev.action || 'attempt_recovery'}**. Rationale: ${a1Ev.detail}`,
+          // State the recommendation once, then only the rationale from the evidence line.
+          answer: `Agent 1 (Recovery Analyst) recommended action **${a1Ev.action || 'attempt_recovery'}**.${
+            a1Ev.detail?.includes('Rationale:') ? ` Rationale: ${a1Ev.detail.split('Rationale:').slice(1).join('Rationale:').trim()}` : ''
+          }`,
           evidence: citations,
           isGrounded: true,
         };
@@ -387,6 +681,10 @@ export class AskRecoverIQService {
     // Revenue query
     if (qLower.includes('revenue') || qLower.includes('how much') || qLower.includes('recovered')) {
       const revEv = evidence.find((e) => e.stage === 'aggregate_metrics' || e.stage === '1_payment_failure');
+      // A global money question without the complete-dataset summary is never answered from fragments.
+      if (!revEv && !caseId) {
+        return { answer: 'The complete revenue figures are not available right now, so I will not estimate them.', evidence: [], isGrounded: false };
+      }
       if (revEv) {
         citations.push({
           caseId: revEv.caseId || caseId,
@@ -395,7 +693,7 @@ export class AskRecoverIQService {
           detail: revEv.detail,
         });
         return {
-          answer: `Recovery revenue status: ${revEv.detail}`,
+          answer: revEv.stage === 'aggregate_metrics' ? revEv.detail : `Recovery revenue status: ${revEv.detail}`,
           evidence: citations,
           isGrounded: true,
         };

@@ -184,6 +184,59 @@ export class MetricsService {
       help: 'Total DLQ event replay attempts executed',
       labelNames: ['target_topic', 'status'],
     });
+
+    // 7. Event lease recovery (processed_events, migration 0006)
+    this.eventLeasesExpired = this.registry.createGauge({
+      name: 'kafka_event_leases_expired',
+      help: 'Events still in processing whose lease has expired (database clock), at the last sweep',
+      labelNames: ['consumer'],
+    });
+    this.eventLeaseExpiredTotal = this.registry.createCounter({
+      name: 'kafka_event_lease_expired_total',
+      help: 'Expired event leases detected and claimed for recovery',
+      labelNames: ['consumer', 'source'],
+    });
+    this.eventLeaseRecoveriesTotal = this.registry.createCounter({
+      name: 'kafka_event_lease_recoveries_total',
+      help: 'Outcome of recovering an event whose lease expired',
+      labelNames: ['consumer', 'source', 'resolution'],
+    });
+    this.eventLeaseExhaustedTotal = this.registry.createCounter({
+      name: 'kafka_event_lease_exhausted_total',
+      help: 'Stranded events that ran out of attempts, by where they were routed',
+      labelNames: ['consumer', 'route'],
+    });
+    // 8. Durable ingestion + transactional outbox (migration 0007)
+    this.ingestionEventsTotal = this.registry.createCounter({
+      name: 'ingestion_events_total',
+      help: 'Incoming payment events by source and result (accepted, duplicate)',
+      labelNames: ['source', 'result', 'via'],
+    });
+    this.outboxPublishedTotal = this.registry.createCounter({
+      name: 'outbox_messages_published_total',
+      help: 'Outbox messages published to Kafka, inline after commit or by the relay',
+      labelNames: ['kind', 'path'],
+    });
+    this.outboxPublishFailuresTotal = this.registry.createCounter({
+      name: 'outbox_publish_failures_total',
+      help: 'Failed attempts to publish an outbox message (it stays pending and is retried)',
+      labelNames: ['kind', 'path'],
+    });
+    this.outboxPending = this.registry.createGauge({
+      name: 'outbox_pending_messages',
+      help: 'Outbox messages not yet published, at the last relay pass',
+      labelNames: [],
+    });
+    this.outboxOldestPendingSeconds = this.registry.createGauge({
+      name: 'outbox_oldest_pending_seconds',
+      help: 'Age of the oldest unpublished outbox message, at the last relay pass',
+      labelNames: [],
+    });
+    this.eventReconciliationRequiredTotal = this.registry.createCounter({
+      name: 'kafka_event_reconciliation_required_total',
+      help: 'Events parked for manual reconciliation because an external action result is unknown',
+      labelNames: ['tool'],
+    });
   }
 
   /**
@@ -385,6 +438,53 @@ export class MetricsService {
       topic: String(topic || 'unknown'),
       failure_type: String(failureType || 'unhandled_error'),
     });
+  }
+
+  setExpiredLeases(consumer, count) {
+    this.eventLeasesExpired.set({ consumer: String(consumer || 'unknown') }, Number(count) || 0);
+  }
+
+  recordLeaseExpired(consumer, source) {
+    this.eventLeaseExpiredTotal.inc({ consumer: String(consumer || 'unknown'), source: String(source || 'sweeper') });
+  }
+
+  recordLeaseRecovery(consumer, source, resolution) {
+    this.eventLeaseRecoveriesTotal.inc({
+      consumer: String(consumer || 'unknown'),
+      source: String(source || 'sweeper'),
+      resolution: String(resolution || 'unknown'),
+    });
+  }
+
+  recordLeaseExhausted(consumer, route) {
+    this.eventLeaseExhaustedTotal.inc({ consumer: String(consumer || 'unknown'), route: String(route || 'dlq') });
+  }
+
+  recordEventReconciliationRequired(tool) {
+    const allowed = ['attempt_recovery', 'schedule_retry', 'send_recovery_message', 'escalate_to_human', 'log_outcome'];
+    this.eventReconciliationRequiredTotal.inc({ tool: allowed.includes(tool) ? tool : 'other' });
+  }
+
+  recordIngestion(source, result, via = 'database') {
+    const sources = ['api', 'razorpay_webhook'];
+    this.ingestionEventsTotal.inc({
+      source: sources.includes(source) ? source : 'other',
+      result: String(result || 'accepted'),
+      via: String(via || 'database'),
+    });
+  }
+
+  recordOutboxPublished(kind, path) {
+    this.outboxPublishedTotal.inc({ kind: String(kind || 'unknown'), path: String(path || 'inline') });
+  }
+
+  recordOutboxPublishFailure(kind, path) {
+    this.outboxPublishFailuresTotal.inc({ kind: String(kind || 'unknown'), path: String(path || 'inline') });
+  }
+
+  setOutboxBacklog(pending, oldestSeconds) {
+    this.outboxPending.set({}, Number(pending) || 0);
+    this.outboxOldestPendingSeconds.set({}, Number(oldestSeconds) || 0);
   }
 
   recordDlqReplay(targetTopic, status) {

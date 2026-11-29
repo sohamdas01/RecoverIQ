@@ -6,7 +6,23 @@
  */
 
 import { config } from '../config/index.js';
-import { POLICY_DECISIONS, RULE_IDS, SUPPORTED_ACTIONS } from './policy.types.js';
+import {
+  POLICY_DECISIONS,
+  RULE_IDS,
+  SUPPORTED_ACTIONS,
+  AUTOMATED_RECOVERY_ACTIONS,
+  COOLDOWN_ACTIONS,
+} from './policy.types.js';
+
+export function killSwitchReason(action, killSwitch = {}) {
+  return `Automated recovery is paused for this merchant (kill switch on${killSwitch.since ? ` since ${killSwitch.since}` : ''}). ` +
+    `'${action}' was not run; escalation and audit logging continue.`;
+}
+
+export function cooldownReason(cooldown = {}) {
+  return `Retry cooldown active: the last payment attempt was at ${cooldown.lastAttemptAt || 'an unknown time'}. ` +
+    `A new attempt is allowed after ${cooldown.nextEligibleAt || 'the cooldown ends'} (${cooldown.minutes || 15}-minute cooldown).`;
+}
 
 export const POLICY_RULES = [
   // -------------------------------------------------------------
@@ -88,6 +104,63 @@ export const POLICY_RULES = [
         return {
           triggered: true,
           reason: `Unsupported or invalid proposed recovery action: '${action}'.`,
+        };
+      }
+      return { triggered: false };
+    },
+  },
+
+  // -------------------------------------------------------------
+  // 1b. Recovery controls (feature #15). Persisted state loaded by the caller into
+  //     ctx.recoveryControls (see recovery-controls.js). Listed after the permanent blocks above,
+  //     so a fraud or terminal-state block stays the primary reason when both apply.
+  //     Human approval does NOT lift these: a reviewer cannot bypass a paused merchant or a cooldown.
+  // -------------------------------------------------------------
+  {
+    id: RULE_IDS.RECOVERY_CONTROLS_UNAVAILABLE,
+    name: 'Recovery Controls Unavailable',
+    description: 'Blocks automated actions when the kill switch and cooldown state cannot be verified (fail closed).',
+    decision: POLICY_DECISIONS.BLOCK,
+    evaluate: (ctx) => {
+      const controls = ctx.recoveryControls;
+      if (controls?.unavailable && AUTOMATED_RECOVERY_ACTIONS.includes(ctx.proposedAction)) {
+        return {
+          triggered: true,
+          reason: `Recovery controls could not be verified, so automated '${ctx.proposedAction}' is blocked. ${controls.reason || ''}`.trim(),
+        };
+      }
+      return { triggered: false };
+    },
+  },
+  {
+    id: RULE_IDS.MERCHANT_KILL_SWITCH,
+    name: 'Merchant Recovery Kill Switch',
+    description: 'Blocks automated payment attempts, scheduled retries and outbound recovery messages while the merchant has paused recovery.',
+    decision: POLICY_DECISIONS.BLOCK,
+    evaluate: (ctx) => {
+      const killSwitch = ctx.recoveryControls?.killSwitch;
+      if (killSwitch?.enabled && AUTOMATED_RECOVERY_ACTIONS.includes(ctx.proposedAction)) {
+        return {
+          triggered: true,
+          reason: killSwitchReason(ctx.proposedAction, killSwitch),
+          details: { killSwitchSince: killSwitch.since || null },
+        };
+      }
+      return { triggered: false };
+    },
+  },
+  {
+    id: RULE_IDS.RETRY_COOLDOWN,
+    name: 'Retry Cooldown',
+    description: 'Blocks a new payment attempt on the same transaction within the configured cooldown after the previous attempt.',
+    decision: POLICY_DECISIONS.BLOCK,
+    evaluate: (ctx) => {
+      const cooldown = ctx.recoveryControls?.cooldown;
+      if (cooldown?.active && COOLDOWN_ACTIONS.includes(ctx.proposedAction)) {
+        return {
+          triggered: true,
+          reason: cooldownReason(cooldown),
+          details: { nextEligibleAt: cooldown.nextEligibleAt, lastAttemptAt: cooldown.lastAttemptAt, cooldownMinutes: cooldown.minutes },
         };
       }
       return { triggered: false };

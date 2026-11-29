@@ -56,6 +56,26 @@ export const config = {
     highValueThreshold: 20000.00,
   },
 
+  // Delayed retry scheduler worker (feature #19). Jobs live in PostgreSQL; these only tune polling.
+  retryScheduler: {
+    enabled: process.env.RETRY_SCHEDULER_ENABLED
+      ? process.env.RETRY_SCHEDULER_ENABLED !== 'false'
+      : process.env.NODE_ENV !== 'test',
+    pollIntervalMs: parseInt(process.env.RETRY_SCHEDULER_POLL_MS || '15000', 10),
+    batchSize: parseInt(process.env.RETRY_SCHEDULER_BATCH_SIZE || '10', 10),
+    // A claimed job not finished within this many seconds is treated as abandoned by a crashed worker.
+    leaseSeconds: parseInt(process.env.RETRY_SCHEDULER_LEASE_SECONDS || '120', 10),
+    // Claims per job before it is failed; bounds retries of transient errors (no infinite loops).
+    maxAttempts: parseInt(process.env.RETRY_SCHEDULER_MAX_ATTEMPTS || '3', 10),
+    // Times a due retry may be pushed back to the end of an active retry cooldown before it is blocked.
+    maxCooldownDeferrals: parseInt(process.env.RETRY_SCHEDULER_MAX_COOLDOWN_DEFERRALS || '3', 10),
+    // Backoff before re-running a job that hit a transient error: base * 2^(attempt - 1) seconds.
+    retryBackoffSeconds: parseInt(process.env.RETRY_SCHEDULER_BACKOFF_SECONDS || '30', 10),
+    maxOutcomePublishAttempts: parseInt(process.env.RETRY_SCHEDULER_MAX_PUBLISH_ATTEMPTS || '5', 10),
+    // Optional: restrict this process's worker to one merchant's jobs. Unset = all merchants.
+    merchantId: process.env.RETRY_SCHEDULER_MERCHANT_ID || null,
+  },
+
   // Kafka Topics & Consumer Groups
   kafka: {
     brokers: (process.env.KAFKA_BROKERS || 'localhost:19092').split(',').map(b => b.trim()),
@@ -65,6 +85,46 @@ export const config = {
     deadLetterTopic: process.env.KAFKA_DLQ_TOPIC || 'dead-letter-events',
     recoveryWorkerGroup: process.env.KAFKA_RECOVERY_GROUP || 'recovery-worker-group',
     outcomeWorkerGroup: process.env.KAFKA_OUTCOME_GROUP || 'outcome-worker-group',
+    // Where a consumer group with NO committed offsets starts: 'earliest' (process the topic's full
+    // retained history; safe because processed_events deduplicates) or 'latest' (only new events).
+    // Never applies to a group that already has committed offsets, so it cannot skip unprocessed events.
+    initialOffset: (process.env.KAFKA_CONSUMER_INITIAL_OFFSET || 'earliest').toLowerCase() === 'latest' ? 'latest' : 'earliest',
+    // How long a worker's exclusive claim on an event lasts before a redelivery may take it over.
+    claimLeaseSeconds: parseInt(process.env.KAFKA_EVENT_CLAIM_LEASE_SECONDS || '300', 10),
+    // Claims an event may receive in total (first delivery + recoveries of expired leases). When they
+    // are used up the lease sweeper dead-letters the event (or parks it for reconciliation if a case
+    // already exists), so a poison event cannot loop forever.
+    maxEventAttempts: parseInt(process.env.KAFKA_EVENT_MAX_ATTEMPTS || '5', 10),
+    // Expired-lease recovery (kafka/lease-sweeper.worker.js). A stranded event is re-claimed only after
+    // lease expiry + backoffBaseSeconds * 2^(attempts-1) (capped at backoffMaxSeconds), database clock.
+    leaseRecovery: {
+      // On by default in production only: a local / dev backend shares its database with test runs.
+      enabled: process.env.KAFKA_LEASE_SWEEPER_ENABLED
+        ? process.env.KAFKA_LEASE_SWEEPER_ENABLED !== 'false'
+        : process.env.NODE_ENV === 'production',
+      pollIntervalMs: parseInt(process.env.KAFKA_LEASE_SWEEPER_POLL_MS || '30000', 10),
+      batchSize: parseInt(process.env.KAFKA_LEASE_SWEEPER_BATCH_SIZE || '10', 10),
+      backoffBaseSeconds: parseInt(process.env.KAFKA_LEASE_BACKOFF_BASE_SECONDS || '30', 10),
+      backoffMaxSeconds: parseInt(process.env.KAFKA_LEASE_BACKOFF_MAX_SECONDS || '3600', 10),
+    },
+    // Topics automated test runs must use (tests/helpers/run-tests.mjs sets them); a test process
+    // refuses to consume anything else, so it can never read real merchant events.
+    testTopicPrefix: 'recoveriq-test.',
+  },
+
+  // Transactional outbox relay (kafka/outbox-relay.worker.js, migration 0007). Publishes accepted
+  // events that could not be published inline (Kafka down, or a crash between commit and publish).
+  // On by default everywhere: without it such events would wait in the outbox. It only handles this
+  // process's own topics, so a dev backend never publishes a test run's messages.
+  outbox: {
+    enabled: process.env.OUTBOX_RELAY_ENABLED ? process.env.OUTBOX_RELAY_ENABLED !== 'false' : true,
+    pollIntervalMs: parseInt(process.env.OUTBOX_RELAY_POLL_MS || '5000', 10),
+    batchSize: parseInt(process.env.OUTBOX_RELAY_BATCH_SIZE || '50', 10),
+    leaseSeconds: parseInt(process.env.OUTBOX_RELAY_LEASE_SECONDS || '60', 10),
+    // The relay leaves a fresh row alone this long so the inline publish after commit does the job.
+    inlineGraceSeconds: parseInt(process.env.OUTBOX_INLINE_GRACE_SECONDS || '15', 10),
+    backoffBaseSeconds: parseInt(process.env.OUTBOX_BACKOFF_BASE_SECONDS || '5', 10),
+    backoffMaxSeconds: parseInt(process.env.OUTBOX_BACKOFF_MAX_SECONDS || '300', 10),
   },
 
   // Retry & DLQ Configuration

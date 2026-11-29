@@ -6,9 +6,10 @@ import { and, eq } from 'drizzle-orm';
  * Customers are scoped to a merchant: the same email under two merchants is two distinct rows.
  * Callers without a merchant (internal/legacy) fall back to the seeded default tenant.
  */
-export async function findOrCreateCustomer(data) {
+/** @param {Object} [executor] drizzle transaction to run in (defaults to the pool) */
+export async function findOrCreateCustomer(data, executor = db) {
   const merchantId = data.merchantId || DEFAULT_MERCHANT_ID;
-  const lookup = () => db
+  const lookup = () => executor
     .select()
     .from(customers)
     .where(and(eq(customers.merchantId, merchantId), eq(customers.email, data.email)))
@@ -18,7 +19,7 @@ export async function findOrCreateCustomer(data) {
   if (existing) {
     return existing;
   }
-  const [created] = await db.insert(customers).values({
+  const [created] = await executor.insert(customers).values({
     merchantId,
     name: data.name,
     email: data.email,

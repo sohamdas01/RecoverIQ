@@ -1,3 +1,6 @@
+import { OPERATIONS, createIdempotencyStore, createOperationRunner, scopeFor } from './idempotency.js';
+import { httpErrorMessage } from './case-query.js';
+
 const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:4000/api';
 
 /**
@@ -75,6 +78,40 @@ function setStoredUser(user) {
 export function clearSession() {
   setAuthToken(null);
   setStoredUser(null);
+  // Pending simulator operations belong to this session: never carry their keys into the next one.
+  getIdempotencyStore().clearAll();
+}
+
+/**
+ * Idempotency keys for simulator operations (see ./idempotency.js). Kept in sessionStorage: per tab,
+ * survives a reload of an unresolved request, gone when the tab closes.
+ */
+let idempotencyStore = null;
+let runOperation = null;
+
+function getIdempotencyStore() {
+  if (!idempotencyStore) {
+    let storage = null;
+    if (typeof window !== 'undefined') {
+      try {
+        storage = window.sessionStorage;
+      } catch {
+        storage = null; // blocked: the store falls back to memory
+      }
+    }
+    idempotencyStore = createIdempotencyStore({ storage });
+  }
+  return idempotencyStore;
+}
+
+function getOperationRunner() {
+  if (!runOperation) runOperation = createOperationRunner({ store: getIdempotencyStore() });
+  return runOperation;
+}
+
+/** The unresolved simulator operation in this tab for the signed-in user, if any. */
+export function pendingSimulation(operation = OPERATIONS.SIMULATE_PURCHASE) {
+  return getIdempotencyStore().pending({ scope: scopeFor(getStoredUser()), operation });
 }
 
 /**
@@ -159,10 +196,10 @@ function getHeaders({ auth = true, customHeaders = {} } = {}) {
  * Central request helper for authenticated backend calls.
  * A 401 means the session is missing/expired/revoked: clear it and send the user to /login.
  */
-async function request(path, { method = 'GET', body, auth = true } = {}) {
+async function request(path, { method = 'GET', body, auth = true, headers = {} } = {}) {
   const res = await fetch(`${BACKEND_URL}${path}`, {
     method,
-    headers: getHeaders({ auth }),
+    headers: getHeaders({ auth, customHeaders: headers }),
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store',
   });
@@ -208,6 +245,28 @@ export async function fetchDecisions(pendingOnly = false, limit = 50) {
   return res.json();
 }
 
+/**
+ * Search / filter / page the merchant's complete case history (GET /api/decisions/search).
+ * `counts` are per outcome tab over search + policy, `total` is the matching cases in `view`,
+ * neither depends on the page. Pass back the `asOf` of the first page to keep later pages on the
+ * same set of cases.
+ */
+export async function searchCases({ q = '', policy = 'ALL', view = 'all', limit = 25, offset = 0, asOf = null } = {}) {
+  const query = new URLSearchParams();
+  if (q.trim()) query.set('q', q.trim());
+  if (policy && policy !== 'ALL') query.set('policy', policy);
+  if (view && view !== 'all') query.set('view', view);
+  query.set('limit', String(limit));
+  query.set('offset', String(offset));
+  if (asOf) query.set('asOf', asOf);
+
+  const res = await request(`/decisions/search?${query.toString()}`);
+  const body = await res.json().catch(() => ({}));
+  // statusText is often empty (HTTP/2, proxies): never produce "Failed to search cases:".
+  if (!res.ok) throw new Error(httpErrorMessage(res.status, res.statusText, body, 'Case search'));
+  return body;
+}
+
 export async function fetchDecisionById(id) {
   const res = await request(`/decisions/${id}`);
   if (!res.ok) throw new Error(`Failed to fetch decision: ${res.statusText}`);
@@ -221,55 +280,24 @@ export async function fetchLiveActivity(limit = 20) {
   return res.json();
 }
 
+/**
+ * Totals over the merchant's complete dataset (GET /api/dashboard/summary), aggregated by the
+ * backend. The dashboard never downloads every case just to count them.
+ */
 export async function fetchDashboardSummary() {
-  // Fetch decisions and transactions concurrently to calculate real metric summary
-  const [decisionsRes, transactionsRes] = await Promise.all([
-    fetchDecisions(false, 100).catch((err) => {
-      if (err instanceof AuthError) throw err;
-      return { success: false, data: [] };
-    }),
-    fetchTransactions().catch((err) => {
-      if (err instanceof AuthError) throw err;
-      return { success: false, data: [] };
-    }),
-  ]);
+  const res = await request('/dashboard/summary');
+  if (!res.ok) throw new Error(`Failed to fetch dashboard summary: ${res.statusText}`);
+  return res.json();
+}
 
-  const cases = decisionsRes.data || [];
-  const txns = transactionsRes.data || [];
-
-  const totalCases = cases.length;
-
-  // Cases still waiting on a reviewer. A case that needed approval and was since
-  // approved, modified or rejected is no longer pending.
-  const pendingReview = cases.filter((c) => c.decision?.status === 'pending_review').length;
-
-  // Blocked or failed cases
-  const blockedOrFailed = cases.filter(
-    (c) => c.decision?.status === 'blocked' || c.decision?.status === 'failed'
-  ).length;
-
-  // Recovered revenue calculation (from transactions with status 'recovered' or executed decisions)
-  const recoveredTxns = txns.filter(
-    (t) => t.transaction?.status === 'recovered' || t.status === 'recovered'
-  );
-
-  const recoveredRevenue = recoveredTxns.reduce((acc, t) => {
-    const amt = parseFloat(t.transaction?.amount || t.amount || 0);
-    return acc + (isNaN(amt) ? 0 : amt);
-  }, 0);
-
-  // Active currency
-  const currency = txns[0]?.transaction?.currency || cases[0]?.transaction?.currency || 'USD';
-
-  return {
-    totalCases,
-    recoveredRevenue,
-    recoveredCount: recoveredTxns.length,
-    pendingReview,
-    blockedOrFailed,
-    currency,
-    recentCases: cases.slice(0, 10),
-  };
+/**
+ * One page of the review queue (newest first) plus `total`, the full queue size.
+ */
+export async function fetchReviewQueue({ limit = 5, offset = 0 } = {}) {
+  const query = new URLSearchParams({ pending: 'true', limit: String(limit), offset: String(offset) });
+  const res = await request(`/decisions?${query.toString()}`);
+  if (!res.ok) throw new Error(`Failed to fetch review queue: ${res.statusText}`);
+  return res.json();
 }
 
 export async function fetchCaseExplanation(caseId) {
@@ -367,14 +395,35 @@ export async function modifyCase(caseId, { modifiedAction, modifiedParams, reaso
   return actionResult(res);
 }
 
-export async function simulatePurchase(payload) {
-  const res = await request('/simulate/purchase', { method: 'POST', body: payload });
-  return actionResult(res);
+/** POST with an Idempotency-Key, normalised to { ok, status, body } for the operation runner. */
+async function postIdempotent(path, body, key) {
+  const res = await request(path, { method: 'POST', body, headers: { 'Idempotency-Key': key } });
+  return { ok: res.ok, status: res.status, body: await res.json().catch(() => ({})) };
 }
 
+/**
+ * One user-initiated simulation. Network / 5xx retries (and a retry after a page reload) reuse the
+ * same Idempotency-Key, so the backend never creates a second event for it; rapid repeat calls with
+ * the same details share one request. Resolves like before: the response body, or
+ * `{ success: false, code, error }`. Throws only if the server could not be reached at all.
+ */
+export async function simulatePurchase(payload) {
+  return getOperationRunner()({
+    scope: scopeFor(getStoredUser()),
+    operation: OPERATIONS.SIMULATE_PURCHASE,
+    payload,
+    send: (key) => postIdempotent('/simulate/purchase', payload, key),
+  });
+}
+
+/** One batch run: retries reuse the batch key; the backend derives `<key>:<index>` per scenario. */
 export async function simulateBatch() {
-  const res = await request('/simulate/batch', { method: 'POST' });
-  return actionResult(res);
+  return getOperationRunner()({
+    scope: scopeFor(getStoredUser()),
+    operation: OPERATIONS.SIMULATE_BATCH,
+    payload: { batch: 'default_scenarios' },
+    send: (key) => postIdempotent('/simulate/batch', undefined, key),
+  });
 }
 
 /**
@@ -385,13 +434,47 @@ export async function getRecoveryDetails(token) {
   return res.json();
 }
 
-export async function submitRecoveryPayment(token, payload) {
-  const res = await fetch(`${BACKEND_URL}/recover/${token}/pay`, {
+// Razorpay Checkout for a recovery link (test mode). The backend prices the order from its own
+// records; nothing about the amount is sent from here.
+export async function createRecoveryCheckoutOrder(token) {
+  const res = await fetch(`${BACKEND_URL}/recover/${token}/order`, { method: 'POST', cache: 'no-store' });
+  return res.json();
+}
+
+// Sends Checkout's signed response for verification. The payment is confirmed only by Razorpay's
+// webhook; this just records that the browser's signature checked out.
+export async function verifyRecoveryCheckout(token, response) {
+  const res = await fetch(`${BACKEND_URL}/recover/${token}/verify`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      razorpay_order_id: response.razorpay_order_id,
+      razorpay_payment_id: response.razorpay_payment_id,
+      razorpay_signature: response.razorpay_signature,
+    }),
   });
   return res.json();
+}
+
+export async function getRecoveryCheckoutStatus(token) {
+  const res = await fetch(`${BACKEND_URL}/recover/${token}/payment-status`, { cache: 'no-store' });
+  return res.json();
+}
+
+/** Simulator: server-priced products for the Razorpay test checkout. */
+export async function fetchRazorpaySimulationProducts() {
+  const res = await request('/simulate/razorpay/products');
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || `Could not load products: ${res.statusText}`);
+  return body;
+}
+
+/** Simulator: creates a real Razorpay TEST order for a product (price set by the server). */
+export async function createRazorpaySimulationOrder({ productId, customerName, customerEmail }) {
+  const res = await request('/simulate/razorpay/order', { method: 'POST', body: { productId, customerName, customerEmail } });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || `Could not create the test order: ${res.statusText}`);
+  return body;
 }
 
 /**
@@ -402,14 +485,61 @@ export async function submitRecoveryPayment(token, payload) {
  * @param {string} [params.caseId] Optional case ID filter
  * @returns {Promise<Object>}
  */
-export async function askRecoverIQ({ question, caseId }) {
+export async function askRecoverIQ({ question, caseId, conversationId }) {
   const res = await request('/admin/recovery-cases/ask', {
     method: 'POST',
-    body: { question, caseId: caseId || undefined },
+    body: { question, caseId: caseId || undefined, conversationId: conversationId || undefined },
   });
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
     throw new Error(errBody.message || `Ask RecoverIQ request failed: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+/**
+ * The signed-in merchant's recovery configuration: kill switch status and guardrail thresholds.
+ */
+export async function fetchMerchantConfig() {
+  const res = await request('/merchant/config');
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || `Could not load recovery settings: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+/**
+ * Turns the merchant's recovery kill switch on or off (merchant admins only; enforced by the API).
+ */
+export async function setRecoveryKillSwitch({ enabled, reason }) {
+  const res = await request('/merchant/config/kill-switch', { method: 'POST', body: { enabled, reason: reason || undefined } });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || `Could not update the kill switch: ${res.statusText}`);
+  return body;
+}
+
+/**
+ * The signed-in user's saved Ask RecoverIQ conversation, oldest first.
+ * The server scopes it to the authenticated merchant and user.
+ */
+export async function fetchAskHistory(conversationId) {
+  const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+  const res = await request(`/admin/recovery-cases/ask/history${query}`);
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || `Could not load the conversation: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+/** Clears the signed-in user's saved Ask RecoverIQ conversation. */
+export async function clearAskHistory(conversationId) {
+  const query = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+  const res = await request(`/admin/recovery-cases/ask/history/clear${query}`, { method: 'POST' });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || `Could not clear the conversation: ${res.statusText}`);
   }
   return res.json();
 }
