@@ -19,7 +19,7 @@ describe('Phase 5 - Step 4: Formal Agent -> Policy Integration Tests', () => {
     await closeDatabasePool();
   });
 
-  it('1. Happy Path (ALLOW): Agent 1 -> Agent 2 -> Policy Engine ALLOW -> Tool Execution -> Recovered Outcome', async () => {
+  it('1. ALLOW path: Agent 1 -> Agent 2 -> Policy Engine ALLOW -> direct retry refused at execution -> Blocked outcome (never Recovered)', async () => {
     const customer = await findOrCreateCustomer({
       name: 'Priya Patel',
       email: `priya.${Date.now()}@example.com`,
@@ -43,15 +43,21 @@ describe('Phase 5 - Step 4: Formal Agent -> Policy Integration Tests', () => {
       customerStats: { previousSuccesses: 3, previousFailures: 0, previousRecoverySuccess: true },
     });
 
-    // 1. Policy Decision Verification
+    // 1. Policy Decision Verification: the policy allows the proposed direct retry ...
     assert.strictEqual(result.policyResult.decision, POLICY_DECISIONS.ALLOW, 'Policy should ALLOW standard recovery');
-    assert.strictEqual(result.decision.status, 'executed');
-    assert.strictEqual(result.outcomeStatus, OUTCOME_TYPES.RECOVERED);
-    assert.strictEqual(result.outcomeEventType, EVENT_TYPES.RECOVERY_COMPLETED);
+    assert.strictEqual(result.agent2Proposal.proposedAction, 'attempt_recovery', 'fixture must propose a direct retry');
+    // ... but execution refuses it: only a verified Razorpay webhook may recover a payment.
+    assert.strictEqual(result.decision.status, 'blocked');
+    assert.strictEqual(result.outcomeStatus, OUTCOME_TYPES.BLOCKED);
+    assert.strictEqual(result.outcomeEventType, EVENT_TYPES.RECOVERY_FAILED);
+    assert.strictEqual(result.outcomePayload.recoveredAmount, 0);
 
-    // 2. Tool Execution Verification
-    assert.ok(result.executionResult, 'Tool must be executed for ALLOW');
-    assert.strictEqual(result.executionResult.success, true);
+    // 2. Tool Execution Verification: invoked, refused, payment untouched
+    assert.ok(result.executionResult, 'Tool must be invoked for ALLOW');
+    assert.strictEqual(result.executionResult.success, false);
+    assert.strictEqual(result.executionResult.blocked, true);
+    assert.strictEqual(result.executionResult.output.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+    assert.strictEqual((await getTransactionById(transaction.id)).transaction.status, 'failed');
 
     // 3. Database Persistence & Audit Separation Verification
     const savedDecision = await getDecisionById(result.decision.id);
@@ -73,7 +79,8 @@ describe('Phase 5 - Step 4: Formal Agent -> Policy Integration Tests', () => {
     // 4. Linked Action Record in DB
     const actions = await getActionsByDecisionId(result.decision.id);
     assert.ok(actions.length > 0, 'Action record must be created and linked');
-    assert.strictEqual(actions[0].status, 'success');
+    assert.strictEqual(actions[0].status, 'skipped');
+    assert.strictEqual(actions[0].result.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
   });
 
   it('2. High-Value Payment (REQUIRE_APPROVAL): Policy Engine enforces limit; Tool execution is strictly BLOCKED/SKIPPED', async () => {

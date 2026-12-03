@@ -94,7 +94,8 @@ export class ReviewService {
     err.statusCode = 409;
     err.code = ruleId === 'RULE_RETRY_COOLDOWN' ? 'RETRY_COOLDOWN_ACTIVE'
       : ruleId === 'RULE_MERCHANT_KILL_SWITCH' ? 'RECOVERY_PAUSED'
-        : 'RECOVERY_CONTROLS_UNAVAILABLE';
+        : ruleId === 'RULE_DIRECT_RETRY_DISABLED' ? 'DIRECT_RETRY_DISABLED'
+          : 'RECOVERY_CONTROLS_UNAVAILABLE';
     err.details = { ruleId, nextEligibleAt, caseStatus: 'pending_review' };
     throw err;
   }

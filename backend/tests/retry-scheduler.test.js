@@ -7,9 +7,10 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';
+import os from 'os';
 import path from 'path';
 import { execFileSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { pool, closeDatabasePool } from '../db/index.js';
 import { findOrCreateCustomer } from '../db/queries/customers.queries.js';
 import { createTransaction } from '../db/queries/transactions.queries.js';
@@ -21,7 +22,7 @@ import { RecoveryOrchestrator } from '../services/recovery/index.js';
 import { RetrySchedulerWorker } from '../services/scheduler/retry-scheduler.worker.js';
 import { RULE_IDS } from '../services/policy/index.js';
 import { processOutcomeMessage } from '../kafka/consumers/outcome.consumer.js';
-import { config } from '../services/config/index.js';
+import { config, isRetrySchedulerEnabled } from '../services/config/index.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
 import { createTestMerchant } from './helpers/auth-fixtures.js';
@@ -118,34 +119,42 @@ describe('Feature #19: delayed retry scheduler', () => {
     await assertNoAttempt(tx);
   });
 
-  it('runs through the orchestrator when due and records the result', async () => {
+  it('runs through the orchestrator when due; the direct retry is refused, so it can never mark the payment recovered', async () => {
     const { tx, decision, jobId } = await scheduleRetry();
     await makeDue(jobId);
     const run = await worker('due').runOnce();
     const r = run.results.find((x) => x.jobId === jobId);
-    assert.strictEqual(r.status, 'executed', JSON.stringify(r));
+    assert.strictEqual(r.status, 'blocked', JSON.stringify(r));
+    assert.strictEqual(r.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
 
     const row = await job(jobId);
-    assert.strictEqual(row.job_status, 'executed');
+    assert.strictEqual(row.job_status, 'blocked');
     assert.ok(row.job_finished_at);
     assert.ok(row.job_result.dueAt && row.job_result.startedAt && row.job_result.scheduledAt);
     assert.strictEqual(row.job_result.policyDecision, 'ALLOW');
+    assert.strictEqual(row.job_result.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+    assert.match(row.job_result.reason, /Direct automated payment retry is disabled/);
     assert.strictEqual(row.job_result.outcomePublished, true);
 
     // A new decision, made by the normal pipeline, linked to the job and the original case.
     const [retry] = await retryDecisions(jobId);
     assert.strictEqual(retry.id, row.job_result.retryDecisionId);
-    assert.strictEqual(retry.status, 'executed');
+    assert.strictEqual(retry.status, 'blocked');
     assert.strictEqual(retry.agent_analyst_response.agent2.proposedAction, 'attempt_recovery');
     assert.strictEqual(retry.agent_analyst_response.lineage.scheduledRetryOriginalCaseId, decision.id);
     assert.ok(retry.agent_analyst_response.policy.appliedRules.length > 0);
+    assert.strictEqual(retry.agent_analyst_response.executionGate.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
 
-    // One real payment attempt, which claimed the cooldown.
-    const after = await txState(tx.id);
-    assert.strictEqual(after.status, 'recovered');
-    assert.strictEqual(after.attempt_count, tx.attemptCount + 1);
-    assert.ok(after.last_recovery_attempt_at);
-    assert.ok(published.some((p) => p.caseId === retry.id && p.outcome === 'recovered'));
+    // The original failed payment is preserved: no status change, no attempt, no cooldown claim.
+    await assertNoAttempt(tx);
+    const payload = published.find((p) => p.caseId === retry.id);
+    assert.strictEqual(payload.outcome, 'blocked');
+    assert.strictEqual(payload.recoveredAmount, 0);
+
+    // Kafka reconciliation of that outcome keeps it blocked and the payment failed.
+    await processOutcomeMessage({ topic: config.kafka.recoveryOutcomesTopic, partition: 0, message: { value: Buffer.from(JSON.stringify(payload)), offset: '0' }, consumer: null });
+    assert.strictEqual((await getDecisionById(retry.id)).decision.status, 'blocked');
+    await assertNoAttempt(tx);
   });
 
   it('survives a restart: a brand-new worker process picks up the job', async () => {
@@ -163,8 +172,9 @@ describe('Feature #19: delayed retry scheduler', () => {
       await disconnectRedis(); await closeDatabasePool(); process.exit(0);`;
     const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: BACKEND_DIR, encoding: 'utf8', env: { ...process.env, NODE_ENV: 'test' } });
     const results = JSON.parse(out.trim().split('\n').pop());
-    assert.deepStrictEqual(results.find((r) => r.jobId === jobId), { jobId, status: 'executed' });
-    assert.strictEqual((await txState(tx.id)).status, 'recovered');
+    assert.deepStrictEqual(results.find((r) => r.jobId === jobId), { jobId, status: 'blocked' });
+    assert.strictEqual((await job(jobId)).job_result.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+    await assertNoAttempt(tx);
   });
 
   it('two workers never run the same job twice', async () => {
@@ -176,7 +186,8 @@ describe('Feature #19: delayed retry scheduler', () => {
     assert.strictEqual(new Set(handled.map((r) => r.jobId)).size, 3);
     for (const j of jobs) {
       assert.strictEqual((await retryDecisions(j.jobId)).length, 1);
-      assert.strictEqual((await txState(j.tx.id)).attempt_count, j.tx.attemptCount + 1);
+      assert.strictEqual((await job(j.jobId)).job_status, 'blocked');
+      await assertNoAttempt(j.tx);
     }
   });
 
@@ -206,7 +217,7 @@ describe('Feature #19: delayed retry scheduler', () => {
     }
   });
 
-  it('the retry cooldown defers a due retry, then it runs once the cooldown is over', async () => {
+  it('the retry cooldown defers a due retry, then it is re-evaluated once the cooldown is over', async () => {
     const { tx, jobId } = await scheduleRetry();
     await pool.query("UPDATE transactions SET last_recovery_attempt_at = now() - interval '2 minutes' WHERE id = $1", [tx.id]);
     await makeDue(jobId);
@@ -226,13 +237,19 @@ describe('Feature #19: delayed retry scheduler', () => {
     assert.strictEqual(mid.status, 'failed');
     assert.strictEqual(mid.attempt_count, tx.attemptCount);
 
-    // Cooldown over: the job goes through the policy again and runs.
+    // Cooldown over: the job goes through the policy again, which allows it; execution then refuses
+    // the direct retry, without touching the payment or the earlier cooldown stamp.
     await pool.query("UPDATE transactions SET last_recovery_attempt_at = now() - interval '16 minutes' WHERE id = $1", [tx.id]);
+    const stamp = (await txState(tx.id)).last_recovery_attempt_at;
     await makeDue(jobId);
     const r2 = (await worker('cool2').runOnce()).results.find((x) => x.jobId === jobId);
-    assert.strictEqual(r2.status, 'executed', JSON.stringify(r2));
+    assert.strictEqual(r2.status, 'blocked', JSON.stringify(r2));
+    assert.strictEqual(r2.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
     assert.strictEqual((await retryDecisions(jobId)).length, 2);
-    assert.strictEqual((await txState(tx.id)).status, 'recovered');
+    const after = await txState(tx.id);
+    assert.strictEqual(after.status, 'failed');
+    assert.strictEqual(after.attempt_count, tx.attemptCount);
+    assert.strictEqual(String(after.last_recovery_attempt_at), String(stamp), 'no new cooldown claim');
   });
 
   it('the cooldown deferral is bounded: past the limit the retry is blocked', async () => {
@@ -292,17 +309,17 @@ describe('Feature #19: delayed retry scheduler', () => {
     await pool.query("UPDATE actions SET job_locked_at = now() - interval '10 minutes' WHERE id = $1", [jobId]);
     const run = await worker('rescuer', { leaseSeconds: 60 }).runOnce();
     assert.ok(run.recovered.some((x) => x.id === jobId));
-    assert.strictEqual(run.results.find((x) => x.jobId === jobId).status, 'executed');
+    assert.strictEqual(run.results.find((x) => x.jobId === jobId).status, 'blocked');
     assert.strictEqual((await job(jobId)).job_attempts, 2);
     assert.strictEqual((await retryDecisions(jobId)).length, 1);
-    assert.strictEqual((await txState(tx.id)).attempt_count, tx.attemptCount + 1);
+    await assertNoAttempt(tx);
   });
 
-  it('a crash after the pipeline ran never causes a second payment attempt', async () => {
+  it('a crash after the pipeline ran never runs the pipeline (or a payment attempt) again', async () => {
     const { tx, decision, jobId } = await scheduleRetry();
     await makeDue(jobId);
     await claimDueRetries('crashed-mid-run', 50, merchant.id);
-    // The crashed worker had already run the pipeline (and the payment attempt) for this job.
+    // The crashed worker had already run the pipeline (and the refused retry) for this job.
     const fresh = (await pool.query('SELECT * FROM transactions WHERE id = $1', [tx.id])).rows[0];
     await RecoveryOrchestrator.orchestrateRecovery({
       transaction: { ...tx, status: fresh.status, attemptCount: fresh.attempt_count },
@@ -313,15 +330,16 @@ describe('Feature #19: delayed retry scheduler', () => {
         agent1Analysis: { recommendation: 'attempt_recovery', rationale: 'crashed run' },
       },
     });
-    const afterFirst = await txState(tx.id);
-    assert.strictEqual(afterFirst.attempt_count, tx.attemptCount + 1);
+    await assertNoAttempt(tx);
 
     await pool.query("UPDATE actions SET job_locked_at = now() - interval '10 minutes' WHERE id = $1", [jobId]);
     const r = (await worker('rescuer2', { leaseSeconds: 60 }).runOnce()).results.find((x) => x.jobId === jobId);
-    assert.strictEqual(r.status, 'executed');
-    assert.strictEqual((await job(jobId)).job_result.recoveredFromInterruptedRun, true);
+    assert.strictEqual(r.status, 'blocked');
+    const row = await job(jobId);
+    assert.strictEqual(row.job_result.recoveredFromInterruptedRun, true);
+    assert.strictEqual(row.job_result.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
     assert.strictEqual((await retryDecisions(jobId)).length, 1, 'pipeline not run again');
-    assert.strictEqual((await txState(tx.id)).attempt_count, afterFirst.attempt_count, 'no second payment attempt');
+    await assertNoAttempt(tx);
   });
 
   it('retries transient errors with backoff and gives up after the attempt limit', async () => {
@@ -345,11 +363,11 @@ describe('Feature #19: delayed retry scheduler', () => {
   });
 
   it('keeps the outcome when Kafka is down and publishes it later', async () => {
-    const { jobId } = await scheduleRetry();
+    const { tx, jobId } = await scheduleRetry();
     await makeDue(jobId);
     const down = worker('kafka-down', {}, { publishOutcome: async () => { throw new Error('KafkaJSConnectionError: broker unavailable'); } });
     const r = (await down.runOnce()).results.find((x) => x.jobId === jobId);
-    assert.strictEqual(r.status, 'executed');
+    assert.strictEqual(r.status, 'blocked');
     let row = await job(jobId);
     assert.strictEqual(row.job_result.outcomePublished, false);
     assert.strictEqual(row.job_result.publishAttempts, 1);
@@ -362,9 +380,49 @@ describe('Feature #19: delayed retry scheduler', () => {
     assert.strictEqual(row.job_result.outcomePublished, true);
     assert.ok(sent.some((p) => p.caseId === row.job_result.retryDecisionId));
 
-    // Reconciling the executed retry's outcome keeps the payment recovered and the case executed.
+    // Reconciling the blocked retry's outcome keeps the case blocked and the payment failed.
     const payload = sent.find((p) => p.caseId === row.job_result.retryDecisionId);
+    assert.strictEqual(payload.outcome, 'blocked');
     await processOutcomeMessage({ topic: config.kafka.recoveryOutcomesTopic, partition: 0, message: { value: Buffer.from(JSON.stringify(payload)), offset: '0' }, consumer: null });
-    assert.strictEqual((await getDecisionById(payload.caseId)).decision.status, 'executed');
+    assert.strictEqual((await getDecisionById(payload.caseId)).decision.status, 'blocked');
+    await assertNoAttempt(tx);
+  });
+
+  describe('enabled only by an explicit RETRY_SCHEDULER_ENABLED=true', () => {
+    it('isRetrySchedulerEnabled: true only for "true"; missing, false and invalid values keep it off', () => {
+      for (const value of [undefined, null, '', ' ', 'false', 'FALSE', '0', '1', 'yes', 'on', 'enabled', 'truthy', true]) {
+        assert.strictEqual(isRetrySchedulerEnabled(value), false, JSON.stringify(value));
+      }
+      for (const value of ['true', 'TRUE', 'True', ' true ']) {
+        assert.strictEqual(isRetrySchedulerEnabled(value), true, JSON.stringify(value));
+      }
+    });
+
+    it('defaults to disabled in every NODE_ENV, and is enabled only by RETRY_SCHEDULER_ENABLED=true', () => {
+      // A fresh process per case, started outside backend/ so no .env file supplies a value.
+      const configUrl = pathToFileURL(path.join(BACKEND_DIR, 'services', 'config', 'index.js')).href;
+      const enabledWith = (vars) => {
+        const env = { ...process.env, ...vars };
+        for (const [k, v] of Object.entries(vars)) if (v === undefined) delete env[k];
+        const out = execFileSync(process.execPath, ['--input-type=module', '-e',
+          `const { config } = await import(${JSON.stringify(configUrl)}); console.log(JSON.stringify(config.retryScheduler.enabled));`],
+        { cwd: os.tmpdir(), encoding: 'utf8', env });
+        return JSON.parse(out.trim().split('\n').pop());
+      };
+      for (const NODE_ENV of ['production', 'development', 'test']) {
+        assert.strictEqual(enabledWith({ NODE_ENV, RETRY_SCHEDULER_ENABLED: undefined }), false, `${NODE_ENV}: missing`);
+        assert.strictEqual(enabledWith({ NODE_ENV, RETRY_SCHEDULER_ENABLED: 'false' }), false, `${NODE_ENV}: false`);
+        assert.strictEqual(enabledWith({ NODE_ENV, RETRY_SCHEDULER_ENABLED: 'yes' }), false, `${NODE_ENV}: invalid`);
+        assert.strictEqual(enabledWith({ NODE_ENV, RETRY_SCHEDULER_ENABLED: 'true' }), true, `${NODE_ENV}: true`);
+      }
+    });
+
+    it('the worker still runs when instantiated explicitly, whatever the configured flag', async () => {
+      const { tx, jobId } = await scheduleRetry();
+      await makeDue(jobId);
+      const r = (await worker('explicit').runOnce()).results.find((x) => x.jobId === jobId);
+      assert.strictEqual(r.status, 'blocked');
+      await assertNoAttempt(tx);
+    });
   });
 });

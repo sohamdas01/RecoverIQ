@@ -41,6 +41,7 @@ import { pool, closeDatabasePool } from '../db/index.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
 import { createTestMerchant } from './helpers/auth-fixtures.js';
+import { withProvenanceIfRecovered } from './helpers/payment-provenance-fixtures.js';
 
 const uniq = () => crypto.randomUUID().slice(0, 8);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -50,12 +51,15 @@ const caseOf = async (id) => (await getDecisionById(id)).decision;
 const PRIMARY_REASON = 'Transaction is already successfully recovered. No action permitted.';
 const SECONDARY_REASON = 'Transaction has already had 3 failed attempts (Max auto: 3). Merchant approval required.';
 
+// A recovered outcome is delivered as a verified Razorpay webhook publishes it, backed by a seeded
+// paid order (the consumer verifies it); every other outcome is delivered unchanged.
 async function deliverOutcome(payload) {
+  const event = await withProvenanceIfRecovered({ version: 1, currency: 'INR', occurredAt: new Date().toISOString(), eventId: crypto.randomUUID(), ...payload });
   return processOutcomeMessage({
     topic: config.kafka.recoveryOutcomesTopic,
     partition: 0,
     message: {
-      value: Buffer.from(JSON.stringify({ version: 1, currency: 'INR', occurredAt: new Date().toISOString(), eventId: crypto.randomUUID(), ...payload })),
+      value: Buffer.from(JSON.stringify(event)),
       offset: '0',
     },
     consumer: null,

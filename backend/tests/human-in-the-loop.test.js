@@ -98,7 +98,51 @@ describe('Phase 5 - Step 5: Human-in-the-Loop Approval Workflow Tests', () => {
   // B. Approve Workflow
   // -------------------------------------------------------------
   describe('B. Approve Workflow & Fresh Policy Re-Evaluation', () => {
-    it('2. Valid APPROVE: Re-evaluates policy fresh -> ALLOW -> Executes Tool -> Outcome Recovered', async () => {
+    it('2. Valid APPROVE of a direct retry: re-evaluates policy fresh -> ALLOW -> execution refuses it; case stays pending, payment untouched', async () => {
+      const customer = await findOrCreateCustomer({
+        name: 'Approve Direct Retry Customer',
+        email: `approve.retry.${Date.now()}@example.com`,
+      });
+      const transaction = await createTransaction({
+        customerId: customer.id,
+        amount: 65000.00, // High-value requiring approval
+        currency: 'INR',
+        paymentMethod: 'card',
+        status: 'failed',
+        failureReason: 'insufficient_funds',
+        attemptCount: 1,
+      });
+      const orchResult = await RecoveryOrchestrator.orchestrateRecovery({
+        transaction,
+        customer,
+        options: {
+          agent2Proposal: {
+            agentName: 'RecoveryExecutor', agentVersion: 'v1.0', proposedAction: 'attempt_recovery', parameters: { forceMockSuccess: true },
+            confidence: 0.95, rationale: 'High confidence retry requiring human approval', reasonCodes: ['HIGH_VALUE'],
+          },
+        },
+      });
+      assert.strictEqual(orchResult.decision.status, 'pending_review');
+
+      await assert.rejects(
+        () => ReviewService.approveCase(orchResult.decision.id, { system: true, reviewerId: 'merchant_finance_lead', reasoning: 'Approve the retry' }),
+        (err) => {
+          assert.strictEqual(err.statusCode, 409);
+          assert.strictEqual(err.code, 'DIRECT_RETRY_DISABLED');
+          assert.strictEqual(err.details.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+          assert.match(err.message, /signed recovery link and verified Razorpay webhook/);
+          return true;
+        }
+      );
+      assert.strictEqual((await getDecisionById(orchResult.decision.id)).decision.status, 'pending_review');
+      const acts = await getActionsByDecisionId(orchResult.decision.id);
+      assert.deepStrictEqual(acts.map((a) => a.status), ['skipped']);
+      const tx = (await getTransactionById(transaction.id)).transaction;
+      assert.strictEqual(tx.status, 'failed');
+      assert.strictEqual(tx.attemptCount, 1);
+    });
+
+    it('2b. Valid APPROVE: Re-evaluates policy fresh -> ALLOW -> Executes Tool -> audit lineage recorded', async () => {
       const customer = await findOrCreateCustomer({
         name: 'Approve Test Customer',
         email: `approve.${Date.now()}@example.com`,
@@ -121,10 +165,11 @@ describe('Phase 5 - Step 5: Human-in-the-Loop Approval Workflow Tests', () => {
           agent2Proposal: {
             agentName: 'RecoveryExecutor',
             agentVersion: 'v1.0',
-            proposedAction: 'attempt_recovery',
+            // A recovery link: the supported way to collect a high-value payment.
+            proposedAction: 'send_recovery_message',
             parameters: {},
             confidence: 0.95,
-            rationale: 'High confidence retry requiring human approval',
+            rationale: 'High-value recovery link requiring human approval',
             reasonCodes: ['HIGH_VALUE'],
           },
         },
@@ -135,15 +180,17 @@ describe('Phase 5 - Step 5: Human-in-the-Loop Approval Workflow Tests', () => {
       // Human Merchant APPROVES via ReviewService
       const approveResult = await ReviewService.approveCase(orchResult.decision.id, { system: true,
         reviewerId: 'merchant_finance_lead',
-        reasoning: 'Verified customer relationship and approved high-value automated retry',
+        reasoning: 'Verified customer relationship and approved high-value recovery link',
       });
 
       assert.strictEqual(approveResult.success, true);
       assert.strictEqual(approveResult.reviewStatus, REVIEW_STATUSES.APPROVED);
       assert.strictEqual(approveResult.policyDecision, POLICY_DECISIONS.ALLOW);
       assert.strictEqual(approveResult.execution.executed, true);
-      assert.strictEqual(approveResult.execution.action, 'attempt_recovery');
+      assert.strictEqual(approveResult.execution.action, 'send_recovery_message');
       assert.strictEqual(approveResult.execution.success, true);
+      // A link is not a payment: the payment stays open until a verified webhook confirms it.
+      assert.strictEqual((await getTransactionById(transaction.id)).transaction.status, 'failed');
 
       // Verify DB State
       const updatedDecision = await getDecisionById(orchResult.decision.id);

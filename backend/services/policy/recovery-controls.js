@@ -113,6 +113,17 @@ export async function enforceAtExecution(toolName, params = {}) {
   }
 }
 
+/**
+ * Read-only kill-switch check: claims nothing (no cooldown slot). Used for an action that is refused
+ * anyway, so a paused merchant still sees the pause as the reason. Null when not paused or unreadable.
+ */
+export async function killSwitchRefusal(toolName, transactionId) {
+  if (!transactionId) return null;
+  const controls = await loadRecoveryControls(transactionId);
+  if (controls.unavailable || !controls.killSwitch?.enabled) return null;
+  return { allowed: false, ruleId: RULE_IDS.MERCHANT_KILL_SWITCH, reason: killSwitchReason(toolName, controls.killSwitch) };
+}
+
 function explainRefusal(toolName, controls) {
   if (controls.unavailable) {
     return { allowed: false, ruleId: RULE_IDS.RECOVERY_CONTROLS_UNAVAILABLE, reason: controls.reason };

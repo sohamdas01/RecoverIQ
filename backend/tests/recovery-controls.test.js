@@ -21,7 +21,8 @@ import { getRecentMessages } from '../db/queries/messages.queries.js';
 import { claimRecoveryAttempt } from '../db/queries/recovery-controls.queries.js';
 import { loadRecoveryControls, enforceAtExecution } from '../services/policy/recovery-controls.js';
 import { evaluatePolicy, RULE_IDS } from '../services/policy/index.js';
-import { executeTool } from '../services/tools/index.js';
+import { executeTool, executeAttemptRecovery } from '../services/tools/index.js';
+import { DIRECT_RETRY_DISABLED_REASON } from '../services/policy/policy.types.js';
 import { RecoveryOrchestrator } from '../services/recovery/index.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
@@ -173,7 +174,7 @@ describe('Feature #15: retry cooldown and merchant kill switch', () => {
       assert.deepStrictEqual(result, { active: true, allowed: false, ruleId: RULE_IDS.RETRY_COOLDOWN });
     });
 
-    it('refuses an approval inside the cooldown with 409 and keeps the case pending; approves once it passes', async () => {
+    it('refuses an approval inside the cooldown with 409 and keeps the case pending; once it passes the direct retry is still refused', async () => {
       const tx = await newTx(tenant.A);
       const decision = await pendingAttemptCase(tx, { forceMockSuccess: false });
       await setLastAttempt(tx.id, 2);
@@ -185,34 +186,43 @@ describe('Feature #15: retry cooldown and merchant kill switch', () => {
       assert.strictEqual((await getDecisionById(decision.id)).decision.status, 'pending_review');
       assert.strictEqual((await getActionsByDecisionId(decision.id)).length, 0);
 
+      // Cooldown over: the approval passes the policy but the execution refuses the direct retry.
       await setLastAttempt(tx.id, COOLDOWN_MIN + 1);
-      const ok = await approve(tenant.A.reviewer, decision.id);
-      assert.strictEqual(ok.status, 200);
-      assert.strictEqual(ok.data.execution.executed, true);
+      const stampBefore = (await loadRecoveryControls(tx.id)).cooldown.lastAttemptAt;
+      const disabled = await approve(tenant.A.reviewer, decision.id);
+      assert.strictEqual(disabled.status, 409, JSON.stringify(disabled.data));
+      assert.strictEqual(disabled.data.code, 'DIRECT_RETRY_DISABLED');
+      assert.strictEqual(disabled.data.details.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+      assert.strictEqual((await getDecisionById(decision.id)).decision.status, 'pending_review');
+      const acts = await getActionsByDecisionId(decision.id);
+      assert.strictEqual(acts.length, 1);
+      assert.strictEqual(acts[0].status, 'skipped');
+      assert.strictEqual((await loadRecoveryControls(tx.id)).cooldown.lastAttemptAt, stampBefore, 'the refused retry claimed no cooldown');
+      assert.strictEqual((await pool.query('SELECT status FROM transactions WHERE id = $1', [tx.id])).rows[0].status, 'failed');
     });
 
-    it('two approvals racing on one payment run the attempt once', async () => {
+    it('two approvals racing on one payment never run a payment attempt', async () => {
       const tx = await newTx(tenant.A);
-      // The gateway "fails" so the payment stays open and only the cooldown can stop the second one.
       const first = await pendingAttemptCase(tx, { forceMockSuccess: false });
-      const second = await pendingAttemptCase(tx, { forceMockSuccess: false });
+      const second = await pendingAttemptCase(tx, { forceMockSuccess: true });
 
       const [r1, r2] = await Promise.all([approve(tenant.A.reviewer, first.id), approve(tenant.A.admin, second.id)]);
-      const statuses = [r1.status, r2.status].sort();
-      assert.deepStrictEqual(statuses, [200, 409], JSON.stringify([r1.data, r2.data]));
-      assert.strictEqual([r1, r2].find((r) => r.status === 409).data.code, 'RETRY_COOLDOWN_ACTIVE');
+      assert.deepStrictEqual([r1.status, r2.status], [409, 409], JSON.stringify([r1.data, r2.data]));
+      assert.deepStrictEqual([r1.data.code, r2.data.code], ['DIRECT_RETRY_DISABLED', 'DIRECT_RETRY_DISABLED']);
 
-      // Real runs end 'success' or 'failed'; a gate refusal is recorded as 'skipped'.
+      // Real runs end 'success' or 'failed'; a refusal is recorded as 'skipped'.
       const ran = (await pool.query(
         "SELECT COUNT(*)::int AS n FROM actions WHERE decision_id = ANY($1) AND tool_name = 'attempt_recovery' AND status IN ('success', 'failed')",
         [[first.id, second.id]]
       )).rows[0].n;
-      assert.strictEqual(ran, 1, 'exactly one payment attempt may run');
+      assert.strictEqual(ran, 0, 'no payment attempt may run');
       const skipped = (await pool.query(
-        "SELECT COUNT(*)::int AS n FROM actions WHERE decision_id = ANY($1) AND status = 'skipped' AND result ->> 'ruleId' = 'RULE_RETRY_COOLDOWN'",
+        "SELECT COUNT(*)::int AS n FROM actions WHERE decision_id = ANY($1) AND status = 'skipped' AND result ->> 'ruleId' = 'RULE_DIRECT_RETRY_DISABLED'",
         [[first.id, second.id]]
       )).rows[0].n;
-      assert.ok(skipped <= 1, 'a refused approval is recorded as skipped, never as executed');
+      assert.strictEqual(skipped, 2, 'each refused approval is recorded as skipped, never as executed');
+      const after = (await pool.query('SELECT status, attempt_count, last_recovery_attempt_at FROM transactions WHERE id = $1', [tx.id])).rows[0];
+      assert.deepStrictEqual(after, { status: 'failed', attempt_count: 1, last_recovery_attempt_at: null });
     });
   });
 
@@ -326,11 +336,27 @@ describe('Feature #15: retry cooldown and merchant kill switch', () => {
       assert.strictEqual(off.status, 200);
       assert.strictEqual(off.data.data.recovery.killSwitch.enabled, false);
 
-      const tx = await newTx(tenant.A);
-      const decision = await pendingAttemptCase(tx);
-      const ok = await approve(tenant.A.reviewer, decision.id);
-      assert.strictEqual(ok.status, 200);
+      // An automated recovery link runs again.
+      const tx = await newTx(tenant.A, { amount: 1500 });
+      const linkCase = await createDecision({
+        transactionId: tx.id,
+        recommendedAction: 'send_recovery_message',
+        guardrailResult: 'REQUIRE_APPROVAL',
+        reasoning: 'Seeded pending send_recovery_message case',
+        status: 'pending_review',
+        mlScore: 0.9,
+        agentAnalystResponse: { agent2: { proposedAction: 'send_recovery_message', parameters: {} } },
+      });
+      const ok = await approve(tenant.A.reviewer, linkCase.id);
+      assert.strictEqual(ok.status, 200, JSON.stringify(ok.data));
       assert.strictEqual(ok.data.execution.executed, true);
+
+      // A direct retry is no longer refused as paused, only as disabled.
+      const tx2 = await newTx(tenant.A);
+      const attemptCase = await pendingAttemptCase(tx2);
+      const refused = await approve(tenant.A.reviewer, attemptCase.id);
+      assert.strictEqual(refused.status, 409);
+      assert.strictEqual(refused.data.code, 'DIRECT_RETRY_DISABLED');
     });
   });
 
@@ -428,15 +454,17 @@ describe('Feature #15: retry cooldown and merchant kill switch', () => {
       return gate;
     }
 
-    it('cooldown race: another attempt claimed the cooldown after the policy read', async () => {
+    it('cooldown race: another attempt claimed the cooldown after the policy read; the direct retry is refused before any claim', async () => {
       const tx = await newTx(tenant.A, { amount: 1999, failureReason: 'bank_outage' });
       await setLastAttempt(tx.id, 2); // a concurrent attempt 2 minutes ago
       const before = await txState(tx.id);
 
       const result = await runWithStaleRead(tx, tenant.A.customer);
-      const gate = await assertRejectedConsistently(result, tx, RULE_IDS.RETRY_COOLDOWN, before, tenant.A);
-      assert.ok(gate.nextEligibleAt, 'records when the payment becomes eligible');
-      assert.match(gate.reason, /Retry cooldown active/);
+      // Refused as a disabled direct retry: it never reaches the cooldown claim, so the earlier stamp
+      // is left exactly as it was (checked by assertRejectedConsistently).
+      const gate = await assertRejectedConsistently(result, tx, RULE_IDS.DIRECT_RETRY_DISABLED, before, tenant.A);
+      assert.strictEqual(gate.nextEligibleAt, null);
+      assert.match(gate.reason, /Direct automated payment retry is disabled/);
     });
 
     it('kill-switch race: the merchant paused recovery after the policy read', async () => {
@@ -453,16 +481,156 @@ describe('Feature #15: retry cooldown and merchant kill switch', () => {
       }
     });
 
-    it('without a race the same path still executes normally', async () => {
+    it('without a race the policy allows the direct retry, and execution records it as blocked (never recovered)', async () => {
+      const tx = await newTx(tenant.A, { amount: 1999, failureReason: 'bank_outage' });
+      const before = await txState(tx.id);
+      const result = await RecoveryOrchestrator.orchestrateRecovery({ transaction: tx, customer: tenant.A.customer });
+      const gate = await assertRejectedConsistently(result, tx, RULE_IDS.DIRECT_RETRY_DISABLED, before, tenant.A);
+      assert.match(gate.reason, /signed recovery link and verified Razorpay webhook/);
+      assert.strictEqual(result.outcomePayload.recoveredAmount, 0, 'no recovered revenue');
+      assert.strictEqual(result.executionResult.success, false);
+      assert.strictEqual((await txState(tx.id)).last_recovery_attempt_at, null, 'the refused retry claimed no cooldown');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // P0 payment safety: a direct automated retry can never fake a successful payment. Only a verified
+  // Razorpay webhook (recovery link + Checkout) marks a payment recovered.
+  describe('D. Direct automated payment retry is disabled', () => {
+    const state = async (id) => (await pool.query(
+      'SELECT status, attempt_count, last_recovery_attempt_at FROM transactions WHERE id = $1', [id]
+    )).rows[0];
+
+    function assertRefused(res) {
+      assert.strictEqual(res.success, false);
+      assert.strictEqual(res.blocked, true);
+      assert.strictEqual(res.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+      assert.strictEqual(res.reason, DIRECT_RETRY_DISABLED_REASON);
+      assert.notStrictEqual(res.status, 'recovered');
+      assert.ok(!res.gatewayResponse, 'no gateway response is invented');
+    }
+    function assertToolRefused(res) {
+      assert.strictEqual(res.success, false);
+      assert.strictEqual(res.blocked, true);
+      assert.strictEqual(res.output.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+      assert.strictEqual(res.output.reason, DIRECT_RETRY_DISABLED_REASON);
+      assert.notStrictEqual(res.output.status, 'recovered');
+    }
+    async function assertUntouched(tx) {
+      // Status, attempt counter and cooldown stamp exactly as seeded: no update, no attempt, no claim.
+      assert.deepStrictEqual(await state(tx.id), { status: 'failed', attempt_count: 1, last_recovery_attempt_at: null });
+    }
+
+    // Runs fn with the given Razorpay key configuration (process env and loaded config), then restores it.
+    async function withRazorpayKeys(keys, fn) {
+      const saved = { env: { id: process.env.RAZORPAY_KEY_ID, secret: process.env.RAZORPAY_KEY_SECRET }, cfg: { ...config.razorpay } };
+      const set = (k, v) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+      try {
+        set('RAZORPAY_KEY_ID', keys.keyId);
+        set('RAZORPAY_KEY_SECRET', keys.keySecret);
+        config.razorpay.keyId = keys.keyId || '';
+        config.razorpay.keySecret = keys.keySecret || '';
+        return await fn();
+      } finally {
+        set('RAZORPAY_KEY_ID', saved.env.id);
+        set('RAZORPAY_KEY_SECRET', saved.env.secret);
+        Object.assign(config.razorpay, saved.cfg);
+      }
+    }
+
+    it('a configured rzp_test_ key cannot make attempt_recovery report a successful payment', async () => {
+      const tx = await newTx(tenant.A, { amount: 1999 });
+      await withRazorpayKeys({ keyId: `rzp_test_${'Unit'}${uniq()}`, keySecret: `unit_secret_${uniq()}` }, async () => {
+        assertRefused(await executeAttemptRecovery({ transactionId: tx.id, amount: 1999, currency: 'INR' }));
+        assertToolRefused(await executeTool('attempt_recovery', { transactionId: tx.id, amount: 1999, currency: 'INR' }));
+      });
+      await assertUntouched(tx);
+    });
+
+    it('missing Razorpay keys cannot trigger a mock payment success', async () => {
+      const tx = await newTx(tenant.A, { amount: 1999 });
+      await withRazorpayKeys({ keyId: undefined, keySecret: undefined }, async () => {
+        assertRefused(await executeAttemptRecovery({ transactionId: tx.id }));
+        assertToolRefused(await executeTool('attempt_recovery', { transactionId: tx.id }));
+      });
+      await withRazorpayKeys({ keyId: 'rzp_test_placeholder_key', keySecret: 'rzp_test_placeholder_secret' }, async () => {
+        assertToolRefused(await executeTool('attempt_recovery', { transactionId: tx.id }));
+      });
+      await assertUntouched(tx);
+    });
+
+    it('forceMockSuccess cannot bypass the guard, from a direct call, the tool executor or a reviewer approval', async () => {
+      const tx = await newTx(tenant.A, { amount: 1999 });
+      for (const forceMockSuccess of [true, false, 'true', 1]) {
+        assertRefused(await executeAttemptRecovery({ transactionId: tx.id, forceMockSuccess }));
+        assertToolRefused(await executeTool('attempt_recovery', { transactionId: tx.id, forceMockSuccess }));
+      }
+      await assertUntouched(tx);
+
+      const decision = await pendingAttemptCase(tx, { forceMockSuccess: true });
+      const res = await approve(tenant.A.reviewer, decision.id);
+      assert.strictEqual(res.status, 409, JSON.stringify(res.data));
+      assert.strictEqual(res.data.code, 'DIRECT_RETRY_DISABLED');
+      assert.strictEqual((await getDecisionById(decision.id)).decision.status, 'pending_review');
+      const acts = await getActionsByDecisionId(decision.id);
+      assert.deepStrictEqual(acts.map((a) => [a.status, a.result.ruleId]), [['skipped', RULE_IDS.DIRECT_RETRY_DISABLED]]);
+      await assertUntouched(tx);
+    });
+
+    it('a direct retry neither updates the payment nor uses up a payment-attempt slot', async () => {
+      const tx = await newTx(tenant.A, { amount: 1999 });
+      // Many refused retries in a row: none of them claims the cooldown, so none blocks a later one
+      // as "cooldown active" and the payment record is never written.
+      const results = await Promise.all(Array.from({ length: 5 }, () => executeTool('attempt_recovery', { transactionId: tx.id })));
+      results.forEach(assertToolRefused);
+      const controls = await loadRecoveryControls(tx.id);
+      assert.strictEqual(controls.cooldown.lastAttemptAt, null);
+      assert.strictEqual(controls.cooldown.active, false);
+      await assertUntouched(tx);
+      // The cooldown machinery itself is intact: an explicit claim still works exactly once.
+      assert.strictEqual((await claimRecoveryAttempt(tx.id, COOLDOWN_MIN)).claimed, true);
+      assert.strictEqual((await claimRecoveryAttempt(tx.id, COOLDOWN_MIN)).claimed, false);
+    });
+
+    it('a refused direct retry is recorded by the orchestrator as blocked, with its own rule, and no recovered revenue', async () => {
       const tx = await newTx(tenant.A, { amount: 1999, failureReason: 'bank_outage' });
       const result = await RecoveryOrchestrator.orchestrateRecovery({ transaction: tx, customer: tenant.A.customer });
-      assert.strictEqual(result.agent2Proposal.proposedAction, 'attempt_recovery');
       assert.strictEqual(result.policyResult.decision, 'ALLOW');
-      assert.ok(!result.executionResult.blocked);
+      assert.strictEqual(result.executionResult.blocked, true);
+      assert.strictEqual(result.outcomeStatus, 'blocked');
+      assert.strictEqual(result.outcomePayload.outcome, 'blocked');
+      assert.strictEqual(result.outcomePayload.recoveredAmount, 0);
+      assert.strictEqual(result.outcomePayload.details.toolOutput.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
       const row = (await getDecisionById(result.decision.id)).decision;
-      assert.strictEqual(row.status, 'executed');
-      assert.ok(!row.agentAnalystResponse.executionGate);
-      assert.ok((await txState(tx.id)).last_recovery_attempt_at, 'the attempt claimed the cooldown');
+      assert.strictEqual(row.status, 'blocked');
+      assert.strictEqual(row.agentAnalystResponse.executionGate.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+      const msgs = (await getRecentMessages(500, { merchantId: tenant.A.merchant.id })).filter((m) => m.transactionId === tx.id);
+      assert.ok(msgs.some((m) => m.eventTaken === 'recovery_blocked' && m.details?.primaryRuleId === RULE_IDS.DIRECT_RETRY_DISABLED));
+      assert.ok(!msgs.some((m) => m.eventTaken === 'action_executed'));
+      await assertUntouched(tx);
+    });
+
+    it('a settled payment is still reported as settled, and a paused merchant as paused (read-only checks, nothing claimed)', async () => {
+      const settled = await newTx(tenant.A, { amount: 1999 });
+      await pool.query("UPDATE transactions SET status = 'recovered' WHERE id = $1", [settled.id]);
+      const res = await executeTool('attempt_recovery', { transactionId: settled.id });
+      assert.strictEqual(res.blocked, true);
+      assert.strictEqual(res.output.alreadySettled, true);
+      assert.strictEqual(res.output.ruleId, RULE_IDS.TERMINAL_STATE_RECOVERED);
+
+      const tx = await newTx(tenant.B, { amount: 1999 });
+      await pool.query('UPDATE merchants SET recovery_paused = true WHERE id = $1', [tenant.B.merchant.id]);
+      try {
+        const paused = await executeTool('attempt_recovery', { transactionId: tx.id });
+        assert.strictEqual(paused.output.ruleId, RULE_IDS.MERCHANT_KILL_SWITCH);
+      } finally {
+        await pool.query('UPDATE merchants SET recovery_paused = false WHERE id = $1', [tenant.B.merchant.id]);
+      }
+      // Merchant A (not paused) is still refused as disabled, never as B's pause.
+      const txA = await newTx(tenant.A, { amount: 1999 });
+      assert.strictEqual((await executeTool('attempt_recovery', { transactionId: txA.id })).output.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+      await assertUntouched(tx);
+      await assertUntouched(txA);
     });
   });
 });

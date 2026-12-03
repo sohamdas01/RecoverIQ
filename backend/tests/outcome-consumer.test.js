@@ -26,6 +26,7 @@ import { createAction, getActionsByDecisionId } from '../db/queries/actions.quer
 import { getMessagesByTransactionId } from '../db/queries/messages.queries.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { closeDatabasePool } from '../db/index.js';
+import { withVerifiedPayment } from './helpers/payment-provenance-fixtures.js';
 
 describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', () => {
   before(async () => {
@@ -71,7 +72,8 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
     });
 
     const eventId = crypto.randomUUID();
-    const outcomePayload = {
+    // A recovered outcome as a verified Razorpay webhook publishes it, backed by its paid order.
+    const outcomePayload = await withVerifiedPayment({
       eventId,
       eventType: EVENT_TYPES.RECOVERY_COMPLETED,
       occurredAt: new Date().toISOString(),
@@ -82,12 +84,8 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
       toolName: 'attempt_recovery',
       recoveredAmount: 4999.00,
       currency: 'INR',
-      details: {
-        gatewayResponse: 'PAYMENT_CAPTURED',
-        retryAttempt: 1,
-      },
       version: 1,
-    };
+    });
 
     const mockMessage = {
       value: Buffer.from(JSON.stringify(outcomePayload), 'utf-8'),
@@ -286,7 +284,8 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
     });
 
     const eventId = crypto.randomUUID();
-    const outcomePayload = {
+    // A recovered outcome as a verified Razorpay webhook publishes it, backed by its paid order.
+    const outcomePayload = await withVerifiedPayment({
       eventId,
       eventType: EVENT_TYPES.RECOVERY_COMPLETED,
       occurredAt: new Date().toISOString(),
@@ -298,7 +297,7 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
       recoveredAmount: 2999.00,
       currency: 'INR',
       version: 1,
-    };
+    });
 
     const mockMessage = {
       value: Buffer.from(JSON.stringify(outcomePayload), 'utf-8'),
@@ -362,7 +361,7 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
     const targetEventId = crypto.randomUUID();
 
     // 3. Publish real outcome event to recovery-outcomes
-    const outcomeEvent = {
+    const outcomeEvent = await withVerifiedPayment({
       eventId: targetEventId,
       eventType: EVENT_TYPES.RECOVERY_COMPLETED,
       occurredAt: new Date().toISOString(),
@@ -373,9 +372,8 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
       toolName: 'attempt_recovery',
       recoveredAmount: 3499.00,
       currency: 'INR',
-      details: { captureResult: 'live_test_capture' },
       version: 1,
-    };
+    });
 
     await publishOutcomeEvent(outcomeEvent);
 

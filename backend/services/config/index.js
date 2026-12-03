@@ -1,6 +1,14 @@
 import * as dotenv from 'dotenv';
 dotenv.config();
 
+/**
+ * The delayed retry scheduler runs only when RETRY_SCHEDULER_ENABLED is explicitly 'true'
+ * (case-insensitive). Missing, 'false' and any other value keep it off, in every NODE_ENV.
+ */
+export function isRetrySchedulerEnabled(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'true';
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '4000', 10),
   env: process.env.NODE_ENV || 'development',
@@ -58,9 +66,9 @@ export const config = {
 
   // Delayed retry scheduler worker (feature #19). Jobs live in PostgreSQL; these only tune polling.
   retryScheduler: {
-    enabled: process.env.RETRY_SCHEDULER_ENABLED
-      ? process.env.RETRY_SCHEDULER_ENABLED !== 'false'
-      : process.env.NODE_ENV !== 'test',
+    // Off unless RETRY_SCHEDULER_ENABLED=true. A due job only re-runs the policy for a direct retry,
+    // which is refused (RULE_DIRECT_RETRY_DISABLED), so it never changes a payment's status.
+    enabled: isRetrySchedulerEnabled(process.env.RETRY_SCHEDULER_ENABLED),
     pollIntervalMs: parseInt(process.env.RETRY_SCHEDULER_POLL_MS || '15000', 10),
     batchSize: parseInt(process.env.RETRY_SCHEDULER_BATCH_SIZE || '10', 10),
     // A claimed job not finished within this many seconds is treated as abandoned by a crashed worker.

@@ -66,6 +66,8 @@ export const DLQ_FAILURE_TYPES = [
   'transient_exhausted',
   'database_error',
   'unhandled_error',
+  // A 'recovered' outcome with no verified Razorpay payment behind it (outcome consumer).
+  'payment_provenance_rejected',
 ];
 
 /**

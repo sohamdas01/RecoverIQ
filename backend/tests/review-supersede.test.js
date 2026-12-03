@@ -30,6 +30,7 @@ import { getMessagesByTransactionId } from '../db/queries/messages.queries.js';
 import { closeDatabasePool } from '../db/index.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
+import { withProvenanceIfRecovered } from './helpers/payment-provenance-fixtures.js';
 
 const ORIGINAL_ANALYSIS = {
   agent1: { recommendation: 'attempt_recovery', rationale: 'Funds likely available after payday' },
@@ -75,10 +76,29 @@ async function deliverOutcome(payload) {
   return processOutcomeMessage({
     topic: config.kafka.recoveryOutcomesTopic,
     partition: 0,
-    message: { value: Buffer.from(JSON.stringify({ version: 1, currency: 'INR', occurredAt: new Date().toISOString(), eventId: crypto.randomUUID(), ...payload })), offset: '0' },
+    // A recovered outcome carries the verified payment a webhook would publish (seeded paid order).
+    message: { value: Buffer.from(JSON.stringify(await withProvenanceIfRecovered({ version: 1, currency: 'INR', occurredAt: new Date().toISOString(), eventId: crypto.randomUUID(), ...payload }))), offset: '0' },
     consumer: null,
     retryConfig: { jitter: false },
   });
+}
+
+/**
+ * Settles the payment the only supported way: the recovered outcome that a verified Razorpay webhook
+ * (recovery link + Checkout) publishes for the case it resolves, reconciled by the outcome consumer.
+ */
+async function settleThroughVerifiedPayment(transaction, decision) {
+  const res = await deliverOutcome({
+    eventType: EVENT_TYPES.RECOVERY_COMPLETED,
+    outcome: OUTCOME_TYPES.RECOVERED,
+    transactionId: transaction.id,
+    caseId: decision.id,
+    customerId: transaction.customerId,
+    toolName: 'attempt_recovery',
+    recoveredAmount: Number(transaction.amount),
+    details: { recoveredVia: 'razorpay_checkout', webhookEventId: `test:${crypto.randomUUID()}` },
+  });
+  assert.strictEqual(res.success, true, JSON.stringify(res));
 }
 
 describe('Stale review cases on a settled payment (QA: fa18c354 / f9180b1a on c0a92acc)', () => {
@@ -89,16 +109,34 @@ describe('Stale review cases on a settled payment (QA: fa18c354 / f9180b1a on c0
     await closeDatabasePool();
   });
 
-  it('approving one case recovers the payment and closes the sibling as superseded, at once', async () => {
+  it('approving a direct retry is refused: nothing is charged and both cases stay reviewable', async () => {
+    const { transaction, first, second } = await paymentWithTwoPendingCases('approve-refused');
+    const before = await txOf(transaction.id);
+
+    await assert.rejects(
+      () => ReviewService.approveCase(first.id, { system: true, reviewerId: 'qa_reviewer', reasoning: 'Approve first case' }),
+      (err) => err.statusCode === 409 && err.code === 'DIRECT_RETRY_DISABLED'
+    );
+
+    const after = await txOf(transaction.id);
+    assert.strictEqual(after.status, 'failed', 'a refused retry never settles the payment');
+    assert.strictEqual(after.attemptCount, before.attemptCount);
+    assert.strictEqual((await caseOf(first.id)).status, 'pending_review');
+    assert.strictEqual((await caseOf(second.id)).status, 'pending_review');
+    assert.ok(await inQueue(first.id));
+    assert.ok(await inQueue(second.id));
+    assert.strictEqual((await supersedeAudits(transaction.id, second.id)).length, 0);
+    assert.ok((await getActionsByDecisionId(first.id)).every((a) => a.status === 'skipped'));
+  });
+
+  it('a verified payment settling one case closes the sibling as superseded, at once', async () => {
     const { transaction, first, second } = await paymentWithTwoPendingCases('approve');
     assert.ok(await inQueue(first.id));
     assert.ok(await inQueue(second.id));
 
-    const result = await ReviewService.approveCase(first.id, { system: true, reviewerId: 'qa_reviewer', reasoning: 'Approve first case' });
-    assert.strictEqual(result.execution.executed, true);
-    assert.strictEqual(result.execution.success, true);
+    // The recovered outcome a verified Razorpay webhook publishes for the case it settles.
+    await settleThroughVerifiedPayment(transaction, first);
 
-    // Synchronous: no dependency on the Kafka outcome consumer having run.
     assert.strictEqual((await txOf(transaction.id)).status, 'recovered');
     assert.strictEqual((await caseOf(first.id)).status, 'executed');
     const sibling = await caseOf(second.id);
@@ -122,7 +160,7 @@ describe('Stale review cases on a settled payment (QA: fa18c354 / f9180b1a on c0
 
   it('approving the superseded sibling is refused and never charges the payment again', async () => {
     const { transaction, first, second } = await paymentWithTwoPendingCases('second-approve');
-    await ReviewService.approveCase(first.id, { system: true, reasoning: 'Approve first case' });
+    await settleThroughVerifiedPayment(transaction, first);
     const attemptsAfterFirst = (await txOf(transaction.id)).attemptCount;
 
     await assert.rejects(
@@ -155,7 +193,7 @@ describe('Stale review cases on a settled payment (QA: fa18c354 / f9180b1a on c0
     assert.strictEqual((await supersedeAudits(transaction.id, first.id)).length, 1);
   });
 
-  it('two reviewers approving both siblings at the same time charge the payment exactly once', async () => {
+  it('two reviewers approving both siblings at the same time never charge the payment', async () => {
     const { transaction, first, second } = await paymentWithTwoPendingCases('race');
     const before = (await txOf(transaction.id)).attemptCount;
 
@@ -163,18 +201,16 @@ describe('Stale review cases on a settled payment (QA: fa18c354 / f9180b1a on c0
       ReviewService.approveCase(first.id, { system: true, reviewerId: 'reviewer_a', reasoning: 'A' }),
       ReviewService.approveCase(second.id, { system: true, reviewerId: 'reviewer_b', reasoning: 'B' }),
     ]);
-    const executed = results.filter((r) => r.status === 'fulfilled' && r.value.execution.success);
-    assert.strictEqual(executed.length, 1, `exactly one approval executes: ${JSON.stringify(results.map((r) => r.status === 'fulfilled' ? 'ok' : r.reason.code))}`);
+    const codes = results.map((r) => (r.status === 'fulfilled' ? 'ok' : r.reason.code));
+    assert.deepStrictEqual(codes, ['DIRECT_RETRY_DISABLED', 'DIRECT_RETRY_DISABLED'], JSON.stringify(codes));
 
     const tx = await txOf(transaction.id);
-    assert.strictEqual(tx.status, 'recovered');
-    assert.strictEqual(tx.attemptCount, before + 1, 'one charge only');
-
-    const winner = executed[0].value.caseId;
-    const loser = winner === first.id ? second.id : first.id;
-    assert.strictEqual((await caseOf(loser)).status, 'superseded');
-    const loserCharges = (await getActionsByDecisionId(loser)).filter((a) => a.status === 'success');
-    assert.strictEqual(loserCharges.length, 0);
+    assert.strictEqual(tx.status, 'failed');
+    assert.strictEqual(tx.attemptCount, before, 'no charge');
+    for (const id of [first.id, second.id]) {
+      assert.strictEqual((await caseOf(id)).status, 'pending_review');
+      assert.strictEqual((await getActionsByDecisionId(id)).filter((a) => a.status === 'success').length, 0);
+    }
   });
 
   it('the payment tool re-checks under its lock and never charges a settled payment', async () => {

@@ -31,6 +31,7 @@ import { CONSUMERS, getProcessedEvent } from '../db/queries/processed-events.que
 import { pool, closeDatabasePool } from '../db/index.js';
 import { disconnectRedis, forgetIdempotencyMarker, hasIdempotencyMarker } from '../redis/redis.client.js';
 import { createTestMerchant } from './helpers/auth-fixtures.js';
+import { withProvenanceIfRecovered } from './helpers/payment-provenance-fixtures.js';
 
 const uniq = () => crypto.randomUUID().slice(0, 8);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -63,8 +64,10 @@ const paymentEvent = (tx, extra = {}) => ({
   ...extra,
 });
 
-const deliverOutcome = (payload, extra = {}) => processOutcomeMessage({
-  topic: config.kafka.recoveryOutcomesTopic, partition: 0, message: msg(payload), consumer: null, retryConfig: { jitter: false, maxRetries: 1 }, ...extra,
+// A recovered outcome is delivered as a verified Razorpay webhook publishes it, backed by a seeded
+// paid order (the consumer verifies it); every other outcome is delivered unchanged.
+const deliverOutcome = async (payload, extra = {}) => processOutcomeMessage({
+  topic: config.kafka.recoveryOutcomesTopic, partition: 0, message: msg(await withProvenanceIfRecovered(payload)), consumer: null, retryConfig: { jitter: false, maxRetries: 1 }, ...extra,
 });
 const deliverPayment = (payload, extra = {}) => processPaymentMessage({
   topic: config.kafka.paymentEventsTopic, partition: 0, message: msg(payload), consumer: null, retryConfig: { jitter: false }, ...extra,
@@ -321,7 +324,7 @@ describe('Durable Kafka event idempotency (processed_events)', () => {
     try {
       const tx = await A.payment();
       const c = await A.addCase(tx);
-      const ev = outcomeEvent(tx, c.id);
+      const ev = await withProvenanceIfRecovered(outcomeEvent(tx, c.id)); // published to Kafka as the webhook would
       const producer = await getProducer();
       await producer.send({ topic, messages: [{ key: tx.id, value: JSON.stringify(ev) }] });
       const high = Number((await admin.fetchTopicOffsets(topic))[0].high);

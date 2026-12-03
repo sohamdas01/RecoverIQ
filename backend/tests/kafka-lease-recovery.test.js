@@ -6,8 +6,10 @@
  * block, no ledger update, no offset commit. The lease is then expired on the database clock and the
  * lease sweeper (or a Kafka redelivery) takes over.
  *
- * Payment executions are counted with transactions.attempt_count, which attempt_recovery increments
- * in SQL on every gateway call (mock gateway: no real payment, no Razorpay call).
+ * The pipeline's action is attempt_recovery, which is refused at execution (RULE_DIRECT_RETRY_DISABLED):
+ * the pipeline still runs end to end (case, action row, outcome), but no payment is ever attempted, so
+ * transactions.attempt_count stays at its seeded value and the payment stays 'failed'. Exactly-once
+ * processing is checked on the case and its single action row.
  *
  * Isolation: throwaway test merchants only; ledger rows carry a per-run topic name
  * ('recoveriq-test.lease-<id>') that the sweepers are scoped to; outcome publishing uses an in-memory
@@ -25,6 +27,7 @@ import { replayDlqEvent } from '../kafka/replay.service.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
 import { EVENT_TYPES, OUTCOME_TYPES } from '../kafka/schemas/events.schema.js';
 import { config } from '../services/config/index.js';
+import { RULE_IDS } from '../services/policy/index.js';
 import { metrics } from '../services/metrics/index.js';
 import { findOrCreateCustomer } from '../db/queries/customers.queries.js';
 import { createTransaction } from '../db/queries/transactions.queries.js';
@@ -34,6 +37,14 @@ import { disconnectRedis } from '../redis/redis.client.js';
 import { createTestMerchant } from './helpers/auth-fixtures.js';
 
 const uniq = () => crypto.randomUUID().slice(0, 8);
+// Seeded attempt_count: unchanged by every run, because no payment attempt is ever made.
+const NO_PAYMENT = 1;
+/** The case's single action: invoked once, refused, never a payment. */
+const assertRefusedOnce = (c) => {
+  assert.strictEqual(c.actions.length, 1, 'the tool was invoked exactly once');
+  assert.strictEqual(c.actions[0].status, 'skipped');
+  assert.strictEqual(c.actions[0].result.ruleId, RULE_IDS.DIRECT_RETRY_DISABLED);
+};
 const RUN_TOPIC = `${config.kafka.testTopicPrefix}lease-${uniq()}`;
 const never = () => new Promise(() => {});
 const deferred = () => {
@@ -43,7 +54,7 @@ const deferred = () => {
 };
 
 // Fixed, high-confidence attempt_recovery proposal on a small amount: the Policy Engine ALLOWs it, so
-// the payment tool really runs (mock gateway). No ML / agent services are called.
+// the tool is invoked (and refused: direct automated retry is disabled). No ML / agent services are called.
 const ALLOW_ATTEMPT = Object.freeze({
   mlPrediction: { probability: 0.92, model_version: 'lease-test', reason_codes: [], attributions: [] },
   agent1Analysis: { agentName: 'LeaseTest', recommendation: 'attempt_recovery', confidence: 0.95, rationale: 'lease recovery test', reasonCodes: [] },
@@ -153,23 +164,30 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     await closeDatabasePool();
   });
 
-  it('baseline: an uninterrupted run executes the payment once, with a stable outcome id and action idempotency key', async () => {
+  it('baseline: an uninterrupted run invokes the (refused) payment tool once, with a stable outcome id and action idempotency key', async () => {
     const tx = await A.payment();
     const ev = paymentEvent(tx);
     const rec = recorder();
     const res = await deliver(ev, { deps: rec });
     assert.strictEqual(res.success, true, JSON.stringify(res));
     assert.strictEqual(res.guardrailDecision, 'ALLOW', 'test fixture must reach the payment tool');
-    assert.strictEqual(res.outcome, OUTCOME_TYPES.RECOVERED);
+    assert.strictEqual(res.outcome, OUTCOME_TYPES.BLOCKED, 'a refused direct retry is blocked, never recovered');
     assert.strictEqual(res.outcomeEventId, outcomeEventIdFor(ev.eventId));
     assert.strictEqual(rec.published.length, 1);
+    assert.strictEqual(rec.published[0].outcome, OUTCOME_TYPES.BLOCKED);
+    assert.strictEqual(rec.published[0].recoveredAmount, 0);
     const [c] = await casesFor(ev.eventId);
     assert.strictEqual(c.actions[0].tool_params.idempotencyKey, `${ev.eventId}:attempt_recovery`);
+    assertRefusedOnce(c);
+    assert.strictEqual(c.status, 'blocked');
     const row = await ledger(ev.eventId);
     assert.strictEqual(row.status, 'completed');
     assert.strictEqual(row.merchant_id, A.merchant.id);
     assert.strictEqual(row.payload.eventId, ev.eventId);
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2); // 1 seeded + 1 gateway call
+    const pay = await payState(tx.id);
+    assert.strictEqual(pay.attempt_count, NO_PAYMENT, 'no gateway call');
+    assert.strictEqual(pay.status, 'failed');
+    assert.strictEqual(pay.last_recovery_attempt_at, null, 'a refused retry never claims the cooldown');
   });
 
   it('worker crash before anything durable: duplicate before expiry is skipped, the sweeper then runs it exactly once', async () => {
@@ -198,9 +216,11 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual(row.status, 'completed');
     assert.strictEqual(row.attempts, 2);
     assert.strictEqual(row.result.recoveredBy, 'sweeper');
-    assert.strictEqual((await casesFor(ev.eventId)).length, 1);
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2, 'exactly one payment attempt');
-    assert.strictEqual((await payState(tx.id)).status, 'recovered');
+    const cases = await casesFor(ev.eventId);
+    assert.strictEqual(cases.length, 1);
+    assertRefusedOnce(cases[0]);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT, 'no payment attempt');
+    assert.strictEqual((await payState(tx.id)).status, 'failed');
     assert.deepStrictEqual(published.map((p) => p.eventId), [outcomeEventIdFor(ev.eventId)]);
     assert.strictEqual((await auditTrail(tx.id, 'event_lease_recovered')).length, 1);
 
@@ -208,7 +228,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     const late = await deliver(ev, { deps: recorder() });
     assert.strictEqual(late.skipped, true);
     assert.strictEqual(late.reason, 'duplicate_event_id');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
   });
 
   it('duplicate delivery after expiry takes over the claim and resumes safely (no sweeper needed)', async () => {
@@ -225,7 +245,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual(row.status, 'completed');
     assert.strictEqual(row.attempts, 2);
     assert.strictEqual((await casesFor(ev.eventId)).length, 1);
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
     assert.strictEqual((await auditTrail(tx.id, 'event_lease_recovered')).length, 1);
   });
 
@@ -252,11 +272,38 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual((await ledger(ev.eventId)).status, 'completed');
   });
 
-  it('crash AFTER the external payment succeeded but before its result was stored: parked for reconciliation, never charged again', async () => {
+  it('crash after the refused direct retry returned but before its result was stored: recorded as interrupted, nothing charged', async () => {
     const tx = await A.payment();
     const ev = paymentEvent(tx);
-    await crashAt(ev, 'tool_executed'); // the mock gateway already captured the payment
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+    await crashAt(ev, 'tool_executed');
+    // The refused retry stamped no attempt, so the fence can prove no charge passed the gate.
+    const atCrash = await payState(tx.id);
+    assert.strictEqual(atCrash.attempt_count, NO_PAYMENT);
+    assert.strictEqual(atCrash.last_recovery_attempt_at, null);
+    await expireLease(ev.eventId);
+
+    const { worker, published } = sweeper();
+    const pass = await worker.runOnce();
+    assert.strictEqual(pass.results.find((r) => r.eventId === ev.eventId).resolution, RESOLUTIONS.INTERRUPTED);
+    const [c] = await casesFor(ev.eventId);
+    assert.strictEqual(c.status, 'blocked');
+    assert.strictEqual(c.actions.length, 1);
+    assert.strictEqual(c.actions[0].status, 'skipped');
+    const pay = await payState(tx.id);
+    assert.strictEqual(pay.attempt_count, NO_PAYMENT);
+    assert.strictEqual(pay.status, 'failed');
+    assert.deepStrictEqual(published.map((p) => p.outcome), [OUTCOME_TYPES.BLOCKED]);
+    assert.strictEqual((await ledger(ev.eventId)).status, 'completed');
+  });
+
+  it('crash AFTER an attempt was stamped past the gate but before its result was stored: parked for reconciliation, never run again', async () => {
+    const tx = await A.payment();
+    const ev = paymentEvent(tx);
+    await crashAt(ev, 'tool_executed');
+    // An attempt stamped after the action was created (e.g. a worker still on pre-fix code during a
+    // deploy): the runner cannot rule out a charge, so it must park the event rather than guess.
+    await pool.query('UPDATE transactions SET last_recovery_attempt_at = clock_timestamp() WHERE id = $1', [tx.id]);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
     await expireLease(ev.eventId);
 
     const { worker, published } = sweeper();
@@ -277,7 +324,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     const dup = await deliver(ev, { deps: recorder() });
     assert.strictEqual(dup.skipped, true);
     assert.strictEqual(dup.reason, 'reconciliation_required');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2, 'exactly one payment execution in total');
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT, 'no payment attempt in total');
 
     // And an operator replay of it is refused until a human reconciles it.
     const dlq = await routeToDlq({
@@ -305,7 +352,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual(published.length, 1);
     assert.deepStrictEqual(published[0], checkpointed);
     assert.strictEqual((await ledger(ev.eventId)).status, 'completed');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
     assert.strictEqual((await casesFor(ev.eventId)).length, 1);
   });
 
@@ -320,7 +367,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     // Republished with the SAME eventId: the outcome consumer's ledger applies it once.
     assert.deepStrictEqual(published.map((p) => p.eventId), [outcomeEventIdFor(ev.eventId)]);
     assert.strictEqual((await ledger(ev.eventId)).status, 'completed');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
   });
 
   it('two simultaneous sweepers never claim the same event; every event is recovered exactly once', async () => {
@@ -343,12 +390,14 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
       const row = await ledger(ev.eventId);
       assert.strictEqual(row.status, 'completed');
       assert.strictEqual(row.attempts, 2);
-      assert.strictEqual((await casesFor(ev.eventId)).length, 1);
-      assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+      const cases = await casesFor(ev.eventId);
+      assert.strictEqual(cases.length, 1);
+      assertRefusedOnce(cases[0]);
+      assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
     }
   });
 
-  it('original worker completing while a sweeper recovers the same event: one completion, one payment, same outcome id', async () => {
+  it('original worker completing while a sweeper recovers the same event: one completion, one case, same outcome id', async () => {
     const tx = await A.payment();
     const ev = paymentEvent(tx);
     const paused = deferred();
@@ -382,7 +431,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual(row.status, 'completed');
     assert.strictEqual(row.attempts, 2);
     assert.strictEqual((await casesFor(ev.eventId)).length, 1);
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2, 'one payment attempt');
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT, 'no payment attempt');
     const ids = new Set([...slowRec.published, ...published].map((p) => p.eventId));
     assert.deepStrictEqual([...ids], [outcomeEventIdFor(ev.eventId)], 'every publish carries the same outcome id');
   });
@@ -416,7 +465,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     assert.strictEqual(stale.skipped, true);
     assert.strictEqual(stale.resolution, RESOLUTIONS.CONCURRENT_OWNER);
     assert.strictEqual((await casesFor(ev.eventId)).length, 1, 'unique index: one case per event');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2, 'one payment attempt');
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT, 'no payment attempt');
     assert.strictEqual((await ledger(ev.eventId)).status, 'completed');
   });
 
@@ -468,7 +517,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
     const final = (await worker.runOnce()).results.find((r) => r.eventId === ev.eventId);
     assert.strictEqual(final.route, 'reconciliation');
     assert.strictEqual((await ledger(ev.eventId)).status, 'reconciliation_required');
-    assert.strictEqual((await payState(tx.id)).attempt_count, 2, 'payment executed once, never again');
+    assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT, 'no payment attempt, before or after parking');
   });
 
   it('tenant isolation: a merchant-scoped sweeper recovers only that merchant\'s events, each on its own data', async () => {
@@ -497,7 +546,7 @@ describe('Expired event-lease recovery (crash safety, no duplicate payments)', (
       assert.strictEqual(row.merchant_id, m.merchant.id);
       const [c] = await casesFor(ev.eventId);
       assert.strictEqual(c.transaction_id, tx.id);
-      assert.strictEqual((await payState(tx.id)).attempt_count, 2);
+      assert.strictEqual((await payState(tx.id)).attempt_count, NO_PAYMENT);
     }
   });
 

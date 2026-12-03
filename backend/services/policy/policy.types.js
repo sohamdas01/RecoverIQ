@@ -21,6 +21,8 @@ export const RULE_IDS = {
   MERCHANT_KILL_SWITCH: 'RULE_MERCHANT_KILL_SWITCH',
   RETRY_COOLDOWN: 'RULE_RETRY_COOLDOWN',
   RECOVERY_CONTROLS_UNAVAILABLE: 'RULE_RECOVERY_CONTROLS_UNAVAILABLE',
+  // Execution time only: a direct automated payment retry is never run (see DIRECT_RETRY_DISABLED_REASON).
+  DIRECT_RETRY_DISABLED: 'RULE_DIRECT_RETRY_DISABLED',
 
   // REQUIRE_APPROVAL rules (Medium precedence)
   MAX_AMOUNT_CEILING: 'RULE_MAX_AMOUNT_CEILING',
@@ -47,6 +49,13 @@ export const AUTOMATED_RECOVERY_ACTIONS = Object.freeze(['attempt_recovery', 'sc
 export const ALWAYS_ALLOWED_ACTIONS = Object.freeze(['escalate_to_human', 'log_outcome']);
 // Actions that are an actual payment attempt, and so subject to the retry cooldown.
 export const COOLDOWN_ACTIONS = Object.freeze(['attempt_recovery']);
+
+// RecoverIQ has no authorized way to charge a customer directly: money is collected only through the
+// signed recovery link + Razorpay Checkout, and a payment counts as recovered only when a verified
+// Razorpay webhook confirms it. So a direct automated retry (`attempt_recovery`) is refused at
+// execution, before the retry cooldown is claimed, and never changes the payment's status.
+export const DIRECT_RETRY_DISABLED_REASON =
+  'Direct automated payment retry is disabled. Use the signed recovery link and verified Razorpay webhook flow.';
 
 export const DECISION_PRECEDENCE = {
   [POLICY_DECISIONS.BLOCK]: 3,

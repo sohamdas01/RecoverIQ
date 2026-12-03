@@ -22,6 +22,7 @@ import { routeToDlq, executeWithRetry } from '../kafka/dlq.service.js';
 import { replayDlqEvent, findDlqEvent } from '../kafka/replay.service.js';
 import { processPaymentMessage } from '../kafka/consumers/recovery.consumer.js';
 import { processOutcomeMessage } from '../kafka/consumers/outcome.consumer.js';
+import { withVerifiedPayment } from './helpers/payment-provenance-fixtures.js';
 
 describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
   before(async () => {
@@ -226,7 +227,8 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
         .returning();
 
       const outcomeEventId = crypto.randomUUID();
-      const outcomePayload = {
+      // As a verified Razorpay webhook publishes it, backed by its paid order.
+      const outcomePayload = await withVerifiedPayment({
         eventId: outcomeEventId,
         eventType: 'recovery.completed',
         occurredAt: new Date().toISOString(),
@@ -238,7 +240,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
         recoveredAmount: 2000,
         currency: 'INR',
         version: 1,
-      };
+      });
 
       const committedOffsets = [];
       const mockConsumer = {
@@ -395,7 +397,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
   // 4. Decision Policy & Guardrail Branch Verification
   // -------------------------------------------------------------
   describe('4. Decision Policy & Guardrail Branch Verification', () => {
-    it('ALLOW Path: Standard amount transaction executes recovery tool and produces outcome recovered', async () => {
+    it('ALLOW Path: Standard amount transaction reaches the recovery tool, which refuses the direct retry (outcome blocked, never recovered)', async () => {
       const [customer] = await db
         .insert(customers)
         .values({
@@ -444,9 +446,13 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
 
       assert.strictEqual(result.success, true);
       assert.strictEqual(result.guardrailDecision, 'ALLOW');
-      assert.strictEqual(result.outcome, 'recovered');
+      assert.strictEqual(result.outcome, 'blocked');
       assert.ok(result.executionResult);
-      assert.strictEqual(result.executionResult.success, true);
+      assert.strictEqual(result.executionResult.success, false);
+      assert.strictEqual(result.executionResult.output.ruleId, 'RULE_DIRECT_RETRY_DISABLED');
+      const [after] = await db.select().from(transactions).where(eq(transactions.id, tx.id));
+      assert.strictEqual(after.status, 'failed', 'the failed payment is preserved');
+      assert.strictEqual(after.attemptCount, 1);
     });
 
     it('REQUIRE_APPROVAL Path: High amount (> ₹50,000) does NOT execute tool and sets pending_review', async () => {
@@ -705,7 +711,8 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
         })
         .returning();
 
-      const outcomePayload = {
+      // As a verified Razorpay webhook publishes it, backed by its paid order.
+      const outcomePayload = await withVerifiedPayment({
         eventId: crypto.randomUUID(),
         eventType: 'recovery.completed',
         occurredAt: new Date().toISOString(),
@@ -720,7 +727,7 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
           toolOutput: { paymentId: 'pay_reconciled_atomic_123', status: 'captured' },
         },
         version: 1,
-      };
+      });
 
       const result = await processOutcomeMessage({
         topic: config.kafka.recoveryOutcomesTopic,

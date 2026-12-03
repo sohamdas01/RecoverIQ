@@ -21,6 +21,7 @@ import {
 import { processPaymentMessage } from '../kafka/consumers/recovery.consumer.js';
 import { processOutcomeMessage } from '../kafka/consumers/outcome.consumer.js';
 import { deserializeEvent } from '../kafka/schemas/events.schema.js';
+import { withVerifiedPayment } from './helpers/payment-provenance-fixtures.js';
 
 describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
   let dlqConsumer;
@@ -476,7 +477,8 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
         },
       };
 
-      const validOutcome = {
+      // As a verified Razorpay webhook publishes it, backed by its paid order.
+      const validOutcome = await withVerifiedPayment({
         eventId: crypto.randomUUID(),
         eventType: 'recovery.completed',
         occurredAt: new Date().toISOString(),
@@ -488,7 +490,7 @@ describe('Step 6: Retry Handling & Dead-Letter Queue (DLQ) Tests', () => {
         recoveredAmount: 3500,
         currency: 'INR',
         version: 1,
-      };
+      });
 
       const result = await processOutcomeMessage({
         topic: config.kafka.recoveryOutcomesTopic,

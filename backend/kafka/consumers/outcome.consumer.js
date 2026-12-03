@@ -27,6 +27,15 @@ import {
 import { metrics } from '../../services/metrics/index.js';
 import { withSpan, extractTraceContext, kafkaHeaderGetter } from '../../services/observability/tracing.service.js';
 import { SpanKind } from '@opentelemetry/api';
+import {
+  PROVENANCE_ERROR_CODE,
+  PROVENANCE_FAILURE_TYPE,
+  PaymentProvenanceError,
+  claimedPaymentReference,
+  evaluateRecoveredProvenance,
+  loadVerifiedWebhookDeliveries,
+  lockClaimedOrder,
+} from './payment-provenance.js';
 
 const consumerLogger = logger.withComponent('outcome_consumer');
 
@@ -65,6 +74,94 @@ export function settleOutcomeStatuses({
   else if (isPendingReview && currentDecisionStatus !== 'pending_review') decisionStatus = currentDecisionStatus;
 
   return { transactionStatus, decisionStatus };
+}
+
+/**
+ * A 'recovered' outcome with no verified Razorpay payment behind it (see payment-provenance.js).
+ * Its reconciliation transaction has rolled back, so the payment, case, action and revenue are exactly
+ * as they were. Following the consumer's DLQ conventions:
+ *  1. route it to the DLQ (failureType 'payment_provenance_rejected'). If that fails the error
+ *     propagates and the offset is NOT committed, so Kafka redelivers and nothing is lost;
+ *  2. mark it dead-lettered in the processed_events ledger: a redelivery of the same eventId is
+ *     skipped, so it can never loop. Only an operator DLQ replay (a new, audited eventId) re-runs it,
+ *     and that replay passes through this same check;
+ *  3. append an audit record with the reason and the checks that failed;
+ *  4. commit the offset.
+ */
+async function rejectUnprovenRecoveredOutcome({ err, event, rawPayload, topic, partition, message, consumer, startTime }) {
+  const rejection = {
+    reason: err.message,
+    failedChecks: err.failedChecks,
+    claimed: { ...err.claimed, recoveredAmount: event.recoveredAmount ?? null, currency: event.currency || null },
+  };
+  metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
+  metrics.recordDlqRouted(topic, PROVENANCE_FAILURE_TYPE);
+  consumerLogger.error('recovered_outcome_rejected_no_payment_provenance', {
+    eventId: event.eventId,
+    caseId: event.caseId,
+    transactionId: event.transactionId,
+    failedChecks: err.failedChecks,
+    isReplay: Boolean(rawPayload?.isReplay),
+  });
+
+  const dlqResult = await routeToDlq({
+    topic,
+    partition,
+    offset: message.offset,
+    error: err,
+    failureType: PROVENANCE_FAILURE_TYPE,
+    retryCount: 0,
+    originalPayload: rawPayload || event,
+    originalEventId: event.eventId,
+    transactionId: event.transactionId,
+    customerId: event.customerId,
+  });
+
+  await markDeadLettered({
+    consumer: CONSUMERS.OUTCOME_RECONCILER,
+    eventId: event.eventId,
+    transactionId: event.transactionId,
+    topic,
+    partition,
+    offset: message.offset,
+    result: { dlqEventId: dlqResult.eventId, failureType: PROVENANCE_FAILURE_TYPE, rejection },
+  });
+
+  await db.insert(messages).values({
+    transactionId: event.transactionId,
+    eventTaken: 'recovery_outcome_rejected',
+    channel: 'system_reconciliation',
+    details: {
+      caseId: event.caseId,
+      outcomeEventId: event.eventId,
+      eventType: event.eventType,
+      outcome: event.outcome,
+      toolName: event.toolName,
+      ...rejection,
+      dlqEventId: dlqResult.eventId,
+      failureType: PROVENANCE_FAILURE_TYPE,
+      transactionStatusChanged: false,
+      ...(rawPayload?.isReplay ? { isReplay: true, originalEventId: rawPayload.originalEventId || null, replayedFromDlqId: rawPayload.replayedFromDlqId || null } : {}),
+      rejectedAt: new Date().toISOString(),
+    },
+  }).catch((auditErr) => consumerLogger.error('Could not record the recovered-outcome rejection audit', { eventId: event.eventId, error: auditErr.message }));
+
+  if (consumer) {
+    await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
+  }
+
+  return {
+    success: false,
+    rejected: true,
+    routedToDlq: true,
+    failureType: PROVENANCE_FAILURE_TYPE,
+    reason: err.message,
+    failedChecks: err.failedChecks,
+    dlqEventId: dlqResult.eventId,
+    eventId: event.eventId,
+    caseId: event.caseId,
+    transactionId: event.transactionId,
+  };
 }
 
 /**
@@ -387,8 +484,10 @@ export async function processOutcomeMessage({ topic, partition, message, consume
     const requestedDecisionStatus = newDecisionStatus;
     let newState = null;
     let duplicateInTransaction = false;
+    let verifiedProvenance = null;
 
     // 6. Atomic Database Transaction with Transient Retry Wrapper & Tracing
+    try {
     await withSpan('reconciliation.db', {
       attributes: {
         'component': 'db_reconciliation',
@@ -420,12 +519,31 @@ export async function processOutcomeMessage({ topic, partition, message, consume
             }
             duplicateInTransaction = false;
 
+            // 6-0a. A recovered outcome needs payment provenance: lock the Razorpay order it names
+            // first (FOR SHARE; same lock order as the webhook: order, then payment).
+            const provenanceOrder = isRecovered ? await lockClaimedOrder(tx, event) : null;
+
             // 6-0. Re-read the payment and the case under row locks. The snapshot above was taken
-            // outside this transaction; another writer (the attempt_recovery tool, a Razorpay webhook,
-            // a concurrent outcome) may have settled the payment since. Deciding against the locked
-            // row closes that read-then-write window: a recovered payment can never be overwritten.
+            // outside this transaction; another writer (a Razorpay webhook, a concurrent outcome) may
+            // have settled the payment since. Deciding against the locked row closes that
+            // read-then-write window: a recovered payment can never be overwritten.
             const [lockedTx] = await tx.select().from(transactions).where(eq(transactions.id, event.transactionId)).for('update');
             const [lockedDecision] = await tx.select().from(decisions).where(eq(decisions.id, event.caseId)).for('update');
+
+            // 6-0b. Applied only if it matches a paid order confirmed by a verified Razorpay webhook,
+            // checked against the locked rows. Otherwise nothing in this transaction commits (not even
+            // the ledger row) and the event is dead-lettered below with the reason.
+            if (isRecovered) {
+              const evaluation = evaluateRecoveredProvenance({
+                event,
+                transaction: lockedTx || null,
+                decision: lockedDecision || null,
+                order: provenanceOrder,
+                webhookDeliveries: await loadVerifiedWebhookDeliveries(tx, provenanceOrder),
+              });
+              if (!evaluation.verified) throw new PaymentProvenanceError(evaluation, claimedPaymentReference(event));
+              verifiedProvenance = evaluation.provenance;
+            }
             const baseTx = lockedTx || currentTx;
             const baseDecision = lockedDecision || currentDecision;
             const settled = settleOutcomeStatuses({
@@ -536,6 +654,7 @@ export async function processOutcomeMessage({ topic, partition, message, consume
                   ? { statusChangeRefused: { requestedTransactionStatus, requestedDecisionStatus, reason: 'settled_lifecycle_state' } }
                   : {}),
                 details: event.details || {},
+                ...(verifiedProvenance ? { paymentProvenance: { verified: true, ...verifiedProvenance } } : {}),
               },
             });
 
@@ -552,6 +671,11 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       }
     );
     });
+    } catch (err) {
+      if (err?.code !== PROVENANCE_ERROR_CODE) throw err;
+      ledgerEventId = null; // recorded as dead-lettered by the handler, with the rejection reason
+      return await rejectUnprovenRecoveredOutcome({ err, event, rawPayload, topic, partition, message, consumer, startTime });
+    }
 
     if (duplicateInTransaction) {
       ledgerEventId = null;
