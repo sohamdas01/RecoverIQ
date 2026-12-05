@@ -75,9 +75,13 @@ async function seed(transactionId, { caseId = null, event = 'payment.captured' }
   };
 }
 
-/** The outcome payload with the verified payment's references, amount and currency (as the webhook publishes it). */
-export async function withVerifiedPayment(payload, options) {
-  const p = await seedVerifiedPayment(payload.transactionId, options);
+/**
+ * The outcome payload with the verified payment's references, amount and currency (as the webhook
+ * publishes it). The order is tied to the payload's case, as createRecoveryOrder ties a recovery
+ * order to its case (razorpay_orders.decision_id); pass { caseId: null } for an order with none.
+ */
+export async function withVerifiedPayment(payload, options = {}) {
+  const p = await seedVerifiedPayment(payload.transactionId, { caseId: payload.caseId ?? null, ...options });
   return {
     ...payload,
     recoveredAmount: p.recoveredAmount,

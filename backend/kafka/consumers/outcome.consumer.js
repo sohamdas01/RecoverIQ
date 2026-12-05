@@ -8,10 +8,16 @@ import {
 } from '../schemas/events.schema.js';
 import { db } from '../../db/index.js';
 import { transactions, decisions, actions, messages } from '../../../drizzle/schema.js';
-import { eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { supersedeStaleReviews, TERMINAL_TRANSACTION_STATUSES } from '../../db/queries/decisions.queries.js';
 import { hasIdempotencyMarker, setIdempotencyMarker } from '../../redis/redis.client.js';
-import { CONSUMERS, getProcessedEvent, markDeadLettered, recordCompletedInTransaction } from '../../db/queries/processed-events.queries.js';
+import {
+  CONSUMERS,
+  claimProvenanceRejectedInTransaction,
+  getProcessedEvent,
+  markDeadLettered,
+  recordCompletedInTransaction,
+} from '../../db/queries/processed-events.queries.js';
 import {
   isTransientError,
   classifyError,
@@ -33,8 +39,11 @@ import {
   PaymentProvenanceError,
   claimedPaymentReference,
   evaluateRecoveredProvenance,
+  isProvenanceRejection,
   loadVerifiedWebhookDeliveries,
   lockClaimedOrder,
+  rejectionFingerprint,
+  resolveAttributedCase,
 } from './payment-provenance.js';
 
 const consumerLogger = logger.withComponent('outcome_consumer');
@@ -77,23 +86,129 @@ export function settleOutcomeStatuses({
 }
 
 /**
+ * Action lifecycle (actions.status): 'pending' -> 'success' | 'failed' | 'skipped' (refused by a gate,
+ * e.g. RULE_DIRECT_RETRY_DISABLED, or interrupted) | 'reconciliation_required' (unknown external
+ * result, parked for a human). The last three are final: an outcome never turns them into 'success'.
+ */
+const FINAL_NON_SUCCESS_ACTION_STATUSES = ['skipped', 'failed', 'reconciliation_required'];
+
+/**
+ * A verified payment is linked only to an action that already completed successfully: the case's
+ * persisted final action (e.g. the send_recovery_message whose link the customer paid through).
+ * It is never evidence for the result of another tool, nor for a 'pending' action whose result is
+ * unknown (owned by lease recovery / reconciliation), and it never upgrades a refused, failed or
+ * parked action.
+ */
+const PAYMENT_LINKABLE_ACTION_STATUSES = ['success'];
+
+/**
+ * For a recovered outcome: the action of the credited case that the payment is linked to, decided only
+ * by persisted data (the case's persisted final action and the action's persisted tool and status).
+ * Latest first, with a stable tie-breaker; row-locked (after the decision, as before). Null when none
+ * qualifies: nothing is then created or marked successful.
+ */
+async function lockPaymentLinkedAction(tx, { decisionId, finalAction }) {
+  if (!decisionId || !finalAction) return null;
+  const [row] = await tx.select().from(actions)
+    .where(and(
+      eq(actions.decisionId, decisionId),
+      eq(actions.toolName, finalAction),
+      inArray(actions.status, PAYMENT_LINKABLE_ACTION_STATUSES),
+    ))
+    .orderBy(desc(actions.executedAt), desc(actions.id))
+    .limit(1)
+    .for('update');
+  return row || null;
+}
+
+/**
+ * For any other outcome (published by RecoverIQ's own pipeline): the case's action for the outcome's
+ * tool, latest first, with a stable tie-breaker; otherwise the case's latest action. Row-locked.
+ */
+async function lockOutcomeAction(tx, { decisionId, toolName }) {
+  if (!decisionId) return null;
+  const [row] = await tx.select().from(actions)
+    .where(eq(actions.decisionId, decisionId))
+    .orderBy(desc(sql`(${actions.toolName} = ${toolName ?? null}) IS TRUE`), desc(actions.executedAt), desc(actions.id))
+    .limit(1)
+    .for('update');
+  return row || null;
+}
+
+/**
+ * The reconciliation audit already written for this genuine Razorpay payment, if any (keyed on the
+ * persisted payment id from the verified provenance). Called while the payment's transactions row is
+ * locked FOR UPDATE: every reconciliation of a payment (and the webhook settling it) takes that lock
+ * (the outcome consumer right after the order row), so two outcomes for one payment run one after
+ * the other and the second sees the first's committed audit (READ COMMITTED: each statement reads the
+ * latest committed rows).
+ */
+async function findPaymentReconciliationAudit(tx, { transactionId, razorpayPaymentId }) {
+  const [row] = await tx.select({ id: messages.id, details: messages.details }).from(messages)
+    .where(and(
+      eq(messages.transactionId, transactionId),
+      eq(messages.eventTaken, 'resolved'),
+      sql`${messages.details} -> 'paymentProvenance' ->> 'razorpayPaymentId' = ${razorpayPaymentId}`,
+    ))
+    .orderBy(messages.createdAt, messages.id)
+    .limit(1);
+  return row || null;
+}
+
+/**
  * A 'recovered' outcome with no verified Razorpay payment behind it (see payment-provenance.js).
  * Its reconciliation transaction has rolled back, so the payment, case, action and revenue are exactly
  * as they were. Following the consumer's DLQ conventions:
  *  1. route it to the DLQ (failureType 'payment_provenance_rejected'). If that fails the error
  *     propagates and the offset is NOT committed, so Kafka redelivers and nothing is lost;
- *  2. mark it dead-lettered in the processed_events ledger: a redelivery of the same eventId is
- *     skipped, so it can never loop. Only an operator DLQ replay (a new, audited eventId) re-runs it,
- *     and that replay passes through this same check;
+ *  2. mark it dead-lettered in the processed_events ledger, with failureType
+ *     'payment_provenance_rejected' and a fingerprint of the rejection;
  *  3. append an audit record with the reason and the checks that failed;
  *  4. commit the offset.
+ *
+ * Such a rejection is NOT final for the eventId (P2-1): every later delivery of that eventId is
+ * checked against the database again, and applied if a verified payment now backs it (the ledger row
+ * is then claimed atomically, see claimProvenanceRejectedInTransaction). So a forged outcome that used
+ * a genuine payment's deterministic eventId first cannot suppress the genuine one. An identical
+ * redelivery that still fails is recognised by its fingerprint and only has its offset committed: no
+ * second DLQ record or audit entry, and nothing is ever applied, so it cannot loop or double-count.
  */
 async function rejectUnprovenRecoveredOutcome({ err, event, rawPayload, topic, partition, message, consumer, startTime }) {
+  const fingerprint = rejectionFingerprint(event, err.failedChecks);
   const rejection = {
     reason: err.message,
     failedChecks: err.failedChecks,
     claimed: { ...err.claimed, recoveredAmount: event.recoveredAmount ?? null, currency: event.currency || null },
+    fingerprint,
   };
+
+  const prior = await getProcessedEvent(CONSUMERS.OUTCOME_RECONCILER, event.eventId);
+  if (isProvenanceRejection(prior) && prior.result?.rejection?.fingerprint === fingerprint) {
+    metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
+    consumerLogger.warn('recovered_outcome_rejected_again_no_payment_provenance', {
+      eventId: event.eventId,
+      transactionId: event.transactionId,
+      failedChecks: err.failedChecks,
+      dlqEventId: prior.result?.dlqEventId || null,
+    });
+    if (consumer) {
+      await consumer.commitOffsets([{ topic, partition, offset: (Number(message.offset) + 1).toString() }]);
+    }
+    return {
+      success: false,
+      rejected: true,
+      duplicateRejection: true,
+      routedToDlq: false,
+      failureType: PROVENANCE_FAILURE_TYPE,
+      reason: err.message,
+      failedChecks: err.failedChecks,
+      dlqEventId: prior.result?.dlqEventId || null,
+      eventId: event.eventId,
+      caseId: event.caseId,
+      transactionId: event.transactionId,
+    };
+  }
+
   metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
   metrics.recordDlqRouted(topic, PROVENANCE_FAILURE_TYPE);
   consumerLogger.error('recovered_outcome_rejected_no_payment_provenance', {
@@ -323,7 +438,11 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       return skipDuplicate('duplicate_event_id', 'redis', 'completed');
     }
     const known = await getProcessedEvent(CONSUMERS.OUTCOME_RECONCILER, event.eventId);
-    if (known && (known.status === 'completed' || known.status === 'dead_lettered')) {
+    // A provenance rejection is never final for its eventId (P2-1): a recovered outcome with that
+    // eventId is checked against the database again below. Every other dead-lettered row is final.
+    const recheckRejection = isProvenanceRejection(known)
+      && (event.outcome === OUTCOME_TYPES.RECOVERED || event.eventType === EVENT_TYPES.RECOVERY_COMPLETED);
+    if (known && !recheckRejection && (known.status === 'completed' || known.status === 'dead_lettered')) {
       ledgerEventId = null;
       if (known.status === 'completed') await setIdempotencyMarker(idempotencyKey, 86400);
       return skipDuplicate(known.status === 'completed' ? 'duplicate_event_id' : 'dead_lettered', 'database', known.status);
@@ -335,7 +454,6 @@ export async function processOutcomeMessage({ topic, partition, message, consume
 
     let currentTx = null;
     let currentDecision = null;
-    let currentAction = null;
 
     try {
       const state = await executeWithRetry(
@@ -356,8 +474,8 @@ export async function processOutcomeMessage({ topic, partition, message, consume
             throw err;
           }
 
-          const existingActions = await db.select().from(actions).where(eq(actions.decisionId, event.caseId)).limit(1);
-          return { tx, dec, act: existingActions[0] || null };
+          // The action to reconcile is chosen inside the reconciliation transaction, under row locks.
+          return { tx, dec };
         },
         {
           maxRetries: entityRecheckRetries,
@@ -370,7 +488,6 @@ export async function processOutcomeMessage({ topic, partition, message, consume
 
       currentTx = state.tx;
       currentDecision = state.dec;
-      currentAction = state.act;
     } catch (err) {
       if (err.isEntityMissing) {
         metrics.recordKafkaProcessed(topic, 'failed', (Date.now() - startTime) / 1000);
@@ -418,7 +535,7 @@ export async function processOutcomeMessage({ topic, partition, message, consume
     const previousState = {
       transactionStatus: currentTx.status,
       decisionStatus: currentDecision.status,
-      actionStatus: currentAction?.status || 'none',
+      actionStatus: 'none', // set from the row-locked action inside the transaction
     };
 
     // 5. Determine New Reconciled States
@@ -485,6 +602,8 @@ export async function processOutcomeMessage({ topic, partition, message, consume
     let newState = null;
     let duplicateInTransaction = false;
     let verifiedProvenance = null;
+    let caseAttribution = null;
+    let paymentAlreadyReconciled = null; // set when this payment was already reconciled by another eventId
 
     // 6. Atomic Database Transaction with Transient Retry Wrapper & Tracing
     try {
@@ -512,12 +631,21 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               originalEventId: rawPayload?.isReplay ? (rawPayload.originalEventId || null) : null,
               replayedFromDlqId: rawPayload?.isReplay ? (rawPayload.replayedFromDlqId || null) : null,
               result: { caseId: event.caseId, eventType: event.eventType, outcome: event.outcome },
-            }, tx);
+            }, tx)
+              // An earlier delivery of this eventId was rejected for missing provenance: claim that row
+              // instead. It stays claimed only if the provenance check below passes and this commits.
+              || (isRecovered && await claimProvenanceRejectedInTransaction({
+                consumer: CONSUMERS.OUTCOME_RECONCILER,
+                eventId: event.eventId,
+                failureType: PROVENANCE_FAILURE_TYPE,
+                result: { caseId: event.caseId, eventType: event.eventType, outcome: event.outcome },
+              }, tx));
             if (!firstApplication) {
               duplicateInTransaction = true;
               return;
             }
             duplicateInTransaction = false;
+            paymentAlreadyReconciled = null; // reset on a retried attempt
 
             // 6-0a. A recovered outcome needs payment provenance: lock the Razorpay order it names
             // first (FOR SHARE; same lock order as the webhook: order, then payment).
@@ -540,12 +668,51 @@ export async function processOutcomeMessage({ topic, partition, message, consume
                 decision: lockedDecision || null,
                 order: provenanceOrder,
                 webhookDeliveries: await loadVerifiedWebhookDeliveries(tx, provenanceOrder),
+                attribution: await resolveAttributedCase(tx, provenanceOrder),
               });
               if (!evaluation.verified) throw new PaymentProvenanceError(evaluation, claimedPaymentReference(event));
               verifiedProvenance = evaluation.provenance;
+              caseAttribution = evaluation.caseAttribution;
             }
+            // P2-2: a verified payment whose case cannot be determined from persisted relationships
+            // settles the payment, but credits no case: the event's caseId is not trusted to pick one.
+            const creditCase = !caseAttribution || caseAttribution.attributed;
+            // The case this outcome is credited to. For a recovered outcome: only the case resolved from
+            // persisted relationships by the provenance check (never the event's caseId).
+            const creditedCaseId = !creditCase ? null : (isRecovered ? caseAttribution.caseId : event.caseId);
             const baseTx = lockedTx || currentTx;
             const baseDecision = lockedDecision || currentDecision;
+            if (isRecovered && creditCase && baseDecision.id !== creditedCaseId) {
+              // Unreachable (the provenance check rejects an event naming another case); never write to a
+              // case other than the attributed one.
+              throw new Error(`Recovered outcome case ${baseDecision.id} is not the attributed case ${creditedCaseId}`);
+            }
+            previousState.transactionStatus = baseTx.status;
+            previousState.decisionStatus = baseDecision.status;
+
+            // 6-0c. One reconciliation per genuine payment. An outcome for a payment that has already been
+            // reconciled (a forced replay or any other new eventId carrying the same verified references)
+            // changes nothing: no payment, case, action or audit write. Its own ledger row still commits.
+            if (isRecovered) {
+              const prior = await findPaymentReconciliationAudit(tx, {
+                transactionId: event.transactionId,
+                razorpayPaymentId: verifiedProvenance.razorpayPaymentId,
+              });
+              if (prior) {
+                paymentAlreadyReconciled = { auditId: prior.id, outcomeEventId: prior.details?.outcomeEventId || null };
+                newTransactionStatus = baseTx.status;
+                newDecisionStatus = baseDecision.status;
+                newState = {
+                  transactionStatus: baseTx.status,
+                  decisionStatus: baseDecision.status,
+                  actionStatus: 'unchanged',
+                  caseAttribution,
+                  paymentAlreadyReconciled: true,
+                };
+                return;
+              }
+            }
+
             const settled = settleOutcomeStatuses({
               currentTransactionStatus: baseTx.status,
               currentDecisionStatus: baseDecision.status,
@@ -554,10 +721,52 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               isPendingReview,
             });
             newTransactionStatus = settled.transactionStatus;
-            newDecisionStatus = settled.decisionStatus;
-            previousState.transactionStatus = baseTx.status;
-            previousState.decisionStatus = baseDecision.status;
-            newState = { transactionStatus: newTransactionStatus, decisionStatus: newDecisionStatus, actionStatus };
+            newDecisionStatus = creditCase ? settled.decisionStatus : baseDecision.status;
+
+            // The credited case's persisted final action. A recovered outcome never sets it: the tool
+            // name it carries is not trusted.
+            const persistedFinalAction = creditCase ? (baseDecision.finalAction || null) : null;
+
+            // 6-0d. The action to reconcile, row-locked. Recovered: only the credited case's action for
+            // its persisted final action that already succeeded (see lockPaymentLinkedAction). Other
+            // outcomes: the case's action for the outcome's tool, latest first.
+            let targetAction = null;
+            if (creditCase) {
+              targetAction = isRecovered
+                ? await lockPaymentLinkedAction(tx, { decisionId: creditedCaseId, finalAction: persistedFinalAction })
+                : await lockOutcomeAction(tx, { decisionId: creditedCaseId, toolName: event.toolName });
+            }
+            previousState.actionStatus = targetAction?.status || 'none';
+            // An outcome never turns a refused, failed or parked action into a success.
+            const actionUpgradeRefused = Boolean(!isRecovered && targetAction && actionStatus === 'success'
+              && FINAL_NON_SUCCESS_ACTION_STATUSES.includes(targetAction.status));
+            let reconciledActionStatus;
+            if (!creditCase) reconciledActionStatus = 'unchanged';
+            else if (isRecovered) reconciledActionStatus = targetAction ? targetAction.status : 'unchanged';
+            else if (actionUpgradeRefused) reconciledActionStatus = targetAction.status;
+            else reconciledActionStatus = actionStatus;
+
+            // For a recovered outcome only verified, persisted payment facts are recorded; the event's
+            // details (toolOutput, toolParams, anything else it carries) are not trusted.
+            const verifiedPaymentDetails = verifiedProvenance ? {
+              source: 'razorpay_webhook',
+              webhookEvent: verifiedProvenance.webhookEvent,
+              webhookEventId: verifiedProvenance.webhookEventId,
+              razorpayOrderId: verifiedProvenance.razorpayOrderId,
+              razorpayPaymentId: verifiedProvenance.razorpayPaymentId,
+              amount: verifiedProvenance.amountMinor / 100,
+              currency: verifiedProvenance.currency,
+            } : null;
+            const outcomeDetails = verifiedPaymentDetails || event.details || {};
+            const recoveredAmount = verifiedProvenance ? verifiedProvenance.amountMinor / 100 : 0;
+
+            newState = {
+              transactionStatus: newTransactionStatus,
+              decisionStatus: newDecisionStatus,
+              actionStatus: reconciledActionStatus,
+              ...(caseAttribution ? { caseAttribution } : {}),
+              ...(isRecovered ? { reconciledActionId: targetAction?.id || null } : {}),
+            };
 
             // 6a. Update Transaction Record
             await tx
@@ -566,8 +775,8 @@ export async function processOutcomeMessage({ topic, partition, message, consume
                 status: newTransactionStatus,
                 metadata: {
                   ...(baseTx.metadata || {}),
-                  ...(event.details || {}),
-                  recoveredAmount: isRecovered ? (event.recoveredAmount || parseFloat(baseTx.amount)) : (baseTx.metadata?.recoveredAmount || 0),
+                  ...outcomeDetails,
+                  recoveredAmount: isRecovered ? recoveredAmount : (baseTx.metadata?.recoveredAmount || 0),
                   lastOutcomeEventId: event.eventId,
                   lastOutcomeType: event.eventType,
                   lastReconciledAt: new Date().toISOString(),
@@ -577,14 +786,19 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               .where(eq(transactions.id, event.transactionId));
 
 
-          // 6b. Update Decision Record
+          // 6b. Update Decision Record (only the credited case). A recovered outcome changes its status
+          // only; its final action stays as persisted.
+          if (creditCase) {
           await tx
             .update(decisions)
-            .set({
-              status: newDecisionStatus,
-              finalAction: event.toolName || currentDecision.finalAction || currentDecision.recommendedAction,
-            })
-            .where(eq(decisions.id, event.caseId));
+            .set(isRecovered
+              ? { status: newDecisionStatus }
+              : {
+                status: newDecisionStatus,
+                finalAction: event.toolName || currentDecision.finalAction || currentDecision.recommendedAction,
+              })
+            .where(eq(decisions.id, creditedCaseId));
+          }
 
           // 6b-2. Once the payment is settled, any case still waiting for
           // review on the same transaction can never run (the review service
@@ -593,32 +807,56 @@ export async function processOutcomeMessage({ topic, partition, message, consume
           // there stuck. Audited; nothing is deleted.
           if (TERMINAL_TRANSACTION_STATUSES.includes(newTransactionStatus)) {
             await supersedeStaleReviews(event.transactionId, {
-              supersededBy: event.caseId,
+              supersededBy: creditedCaseId,
               reason: `Payment already ${newTransactionStatus} through another case (outcome ${event.eventType}).`,
               executor: tx,
             });
           }
 
-          // 6c. Reconcile / Insert Action Record
-          if (currentAction) {
-            await tx
-              .update(actions)
-              .set({
-                status: actionStatus,
-                result: {
-                  ...(currentAction.result || {}),
-                  ...(event.details?.toolOutput || {}),
-                  outcome: event.outcome,
-                  outcomeEventId: event.eventId,
-                  reconciledAt: new Date().toISOString(),
-                },
-              })
-              .where(eq(actions.id, currentAction.id));
+          // 6c. Reconcile the action (only for the credited case)
+          if (!creditCase) {
+            // Nothing: no action is marked successful for a case the payment was not attributed to.
+          } else if (isRecovered) {
+            // Link the payment to the action that already succeeded; its status is not changed. With no
+            // such action nothing is created: a payment is not the result of any tool.
+            if (targetAction) {
+              await tx
+                .update(actions)
+                .set({
+                  result: {
+                    ...(targetAction.result || {}),
+                    paymentReconciliation: {
+                      outcome: event.outcome,
+                      outcomeEventId: event.eventId,
+                      razorpayOrderId: verifiedProvenance.razorpayOrderId,
+                      razorpayPaymentId: verifiedProvenance.razorpayPaymentId,
+                      reconciledAt: new Date().toISOString(),
+                    },
+                  },
+                })
+                .where(and(eq(actions.id, targetAction.id), inArray(actions.status, PAYMENT_LINKABLE_ACTION_STATUSES)));
+            }
+          } else if (targetAction) {
+            if (!actionUpgradeRefused) {
+              await tx
+                .update(actions)
+                .set({
+                  status: actionStatus,
+                  result: {
+                    ...(targetAction.result || {}),
+                    ...(event.details?.toolOutput || {}),
+                    outcome: event.outcome,
+                    outcomeEventId: event.eventId,
+                    reconciledAt: new Date().toISOString(),
+                  },
+                })
+                .where(eq(actions.id, targetAction.id));
+            }
           } else if (event.toolName) {
             await tx
               .insert(actions)
               .values({
-                decisionId: event.caseId,
+                decisionId: creditedCaseId,
                 toolName: event.toolName,
                 toolParams: event.details?.toolParams || {},
                 status: actionStatus,
@@ -632,19 +870,21 @@ export async function processOutcomeMessage({ topic, partition, message, consume
           }
 
           // 6d. Append Immutable Audit Log in Messages Table
+          const auditToolName = isRecovered ? persistedFinalAction : event.toolName;
           await tx
             .insert(messages)
             .values({
               transactionId: event.transactionId,
               eventTaken,
-              channel: event.toolName === 'send_recovery_message' ? 'email' : 'system_reconciliation',
+              channel: auditToolName === 'send_recovery_message' ? 'email' : 'system_reconciliation',
               details: {
-                caseId: event.caseId,
+                caseId: creditedCaseId,
                 outcomeEventId: event.eventId,
                 eventType: event.eventType,
                 outcome: event.outcome,
-                toolName: event.toolName,
-                recoveredAmount: event.recoveredAmount || 0,
+                toolName: auditToolName,
+                ...(isRecovered && (event.toolName ?? null) !== auditToolName ? { claimedToolName: event.toolName ?? null } : {}),
+                recoveredAmount: isRecovered ? recoveredAmount : (event.recoveredAmount || 0),
                 reconciledAt: new Date().toISOString(),
                 // What the outcome asked for vs. what the lifecycle rules allowed (e.g. a late
                 // failure on an already-recovered payment leaves it recovered).
@@ -653,8 +893,16 @@ export async function processOutcomeMessage({ topic, partition, message, consume
                 ...(requestedTransactionStatus !== newTransactionStatus || requestedDecisionStatus !== newDecisionStatus
                   ? { statusChangeRefused: { requestedTransactionStatus, requestedDecisionStatus, reason: 'settled_lifecycle_state' } }
                   : {}),
-                details: event.details || {},
-                ...(verifiedProvenance ? { paymentProvenance: { verified: true, ...verifiedProvenance } } : {}),
+                ...(actionUpgradeRefused
+                  ? { actionStatusChangeRefused: { actionId: targetAction.id, actionStatus: targetAction.status, requestedActionStatus: actionStatus } }
+                  : {}),
+                details: outcomeDetails,
+                ...(verifiedProvenance ? {
+                  paymentProvenance: { verified: true, ...verifiedProvenance },
+                  caseAttribution,
+                  reconciledActionId: targetAction?.id || null,
+                } : {}),
+                ...(creditCase ? {} : { claimedCaseId: event.caseId }),
               },
             });
 
@@ -707,8 +955,9 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       previousState,
       newState,
       outcome: event.outcome,
-      recoveredAmount: event.recoveredAmount || 0,
-      processingResult: 'reconciled_atomic',
+      recoveredAmount: verifiedProvenance ? verifiedProvenance.amountMinor / 100 : (event.recoveredAmount || 0),
+      processingResult: paymentAlreadyReconciled ? 'payment_already_reconciled' : 'reconciled_atomic',
+      ...(paymentAlreadyReconciled ? { paymentAlreadyReconciled } : {}),
       durationMs,
     });
 
@@ -719,6 +968,7 @@ export async function processOutcomeMessage({ topic, partition, message, consume
       transactionId: event.transactionId,
       previousState,
       newState,
+      ...(paymentAlreadyReconciled ? { paymentAlreadyReconciled: true, priorReconciliation: paymentAlreadyReconciled } : {}),
       durationMs,
     };
   } catch (error) {

@@ -18,6 +18,7 @@
  *    database clock, and never once `attempts` has reached the configured maximum (the lease sweeper
  *    then exhausts it). 'reconciliation_required' is terminal for automation: only a human resolves it.
  */
+import { sql } from 'drizzle-orm';
 import { pool, db } from '../index.js';
 import { processedEvents } from '../../../drizzle/schema.js';
 
@@ -103,6 +104,27 @@ export async function recordCompletedInTransaction({
     .onConflictDoNothing()
     .returning({ eventId: processedEvents.eventId });
   return rows.length === 1;
+}
+
+/**
+ * Claims, inside the caller's reconciliation transaction, an event whose earlier delivery was
+ * rejected only for missing payment provenance (status 'dead_lettered', failureType
+ * 'payment_provenance_rejected'). Such a rejection is not final: the same eventId may arrive again
+ * once a verified payment exists (e.g. a forged outcome that used a genuine payment's deterministic
+ * eventId first). The row moves to 'completed' only if the caller's transaction commits, i.e. only if
+ * the provenance check passes this time; otherwise the rollback restores the rejection. Any other
+ * dead-lettered or completed row is never touched. Returns true when this call claimed it.
+ */
+export async function claimProvenanceRejectedInTransaction({ consumer, eventId, failureType, result = null }, drizzleTx) {
+  const res = await drizzleTx.execute(sql`
+    UPDATE processed_events
+       SET status = 'completed', completed_at = now(), updated_at = now(), lease_expires_at = NULL,
+           result = COALESCE(${json(result)}::jsonb, '{}'::jsonb)
+                    || jsonb_build_object('supersededProvenanceRejection', result -> 'rejection')
+     WHERE consumer = ${consumer} AND event_id = ${eventId}
+       AND status = 'dead_lettered' AND result ->> 'failureType' = ${failureType}
+    RETURNING event_id`);
+  return (res?.rows || res || []).length === 1;
 }
 
 /**

@@ -13,6 +13,7 @@
  * none of them is taken as proof. A pre-fix fake outcome, or a DLQ replay of one, has no paid order
  * behind it and is rejected.
  */
+import crypto from 'crypto';
 import { sql } from 'drizzle-orm';
 
 export const PROVENANCE_FAILURE_TYPE = 'payment_provenance_rejected';
@@ -63,6 +64,53 @@ export async function loadVerifiedWebhookDeliveries(executor, order) {
 }
 
 /**
+ * The recovery case a paid order is attributed to, from persisted relationships only (never from
+ * the event's caseId):
+ *  1. razorpay_orders.decision_id, set when the order was created for a case;
+ *  2. otherwise the transaction's only case (decisions.transaction_id), when it has exactly one.
+ * Anything else (several cases, or none) is ambiguous: the payment can still be recovered, but no
+ * case, decision or action is credited with it.
+ *
+ * @returns {Promise<{ caseId: string|null, source: 'order'|'single_case'|null, reason?: string }>}
+ */
+export async function resolveAttributedCase(executor, order) {
+  if (!order) return { caseId: null, source: null, reason: 'no_order' };
+  if (order.decision_id) return { caseId: order.decision_id, source: 'order' };
+  const result = await executor.execute(sql`
+    SELECT id FROM decisions WHERE transaction_id = ${order.transaction_id} ORDER BY created_at LIMIT 2`);
+  const cases = rowsOf(result);
+  if (cases.length === 1) return { caseId: cases[0].id, source: 'single_case' };
+  return { caseId: null, source: null, reason: cases.length === 0 ? 'no_case' : 'multiple_cases' };
+}
+
+/** Attribution implied by the order alone (pure callers that pass no resolved attribution). */
+const attributionFromOrder = (order) => (order?.decision_id
+  ? { caseId: order.decision_id, source: 'order' }
+  : { caseId: null, source: null, reason: 'not_resolved' });
+
+/**
+ * Identifies one provenance rejection, so an identical redelivery is recognised and not written to
+ * the DLQ or the audit trail again. Built from what was claimed and what failed, never trusted for
+ * anything else: every delivery is still re-checked against the database.
+ */
+export function rejectionFingerprint(event, failedChecks) {
+  const claimed = claimedPaymentReference(event);
+  return crypto.createHash('sha256').update(JSON.stringify({
+    transactionId: event.transactionId,
+    caseId: event.caseId,
+    razorpayOrderId: claimed.razorpayOrderId,
+    razorpayPaymentId: claimed.razorpayPaymentId,
+    recoveredAmount: event.recoveredAmount ?? null,
+    currency: event.currency ?? null,
+    failedChecks: [...failedChecks].sort(),
+  })).digest('hex');
+}
+
+/** A ledger row written for a provenance rejection: re-checked on every delivery, never terminal. */
+export const isProvenanceRejection = (ledgerRow) => ledgerRow?.status === 'dead_lettered'
+  && ledgerRow?.result?.failureType === PROVENANCE_FAILURE_TYPE;
+
+/**
  * Pure check of a recovered outcome against the persisted, row-locked state.
  *
  * @param {Object} p
@@ -71,12 +119,16 @@ export async function loadVerifiedWebhookDeliveries(executor, order) {
  * @param {Object} p.decision     locked decisions row (drizzle shape)
  * @param {Object|null} p.order   locked razorpay_orders row (snake_case) or null
  * @param {Object[]} p.webhookDeliveries razorpay_webhook_events rows for the order's payment
- * @returns {{ verified: boolean, failedChecks: string[], reason: string, provenance: Object|null }}
+ * @param {Object} [p.attribution] resolveAttributedCase() result; derived from the order when omitted
+ * @returns {{ verified: boolean, failedChecks: string[], reason: string, provenance: Object|null,
+ *   caseAttribution: { attributed: boolean, caseId: string|null, source: string|null, reason?: string } }}
  */
-export function evaluateRecoveredProvenance({ event, transaction, decision, order, webhookDeliveries = [] }) {
+export function evaluateRecoveredProvenance({ event, transaction, decision, order, webhookDeliveries = [], attribution }) {
   const failed = [];
   const claimed = claimedPaymentReference(event);
   const details = event?.details || {};
+  const attributed = attribution || attributionFromOrder(order);
+  let verifiedDelivery = null;
 
   if (!claimed.razorpayOrderId || !claimed.razorpayPaymentId) failed.push('payment_reference_missing');
   if (decision && decision.transactionId !== event.transactionId) failed.push('case_transaction_mismatch');
@@ -86,7 +138,9 @@ export function evaluateRecoveredProvenance({ event, transaction, decision, orde
   } else {
     if (order.status !== 'paid' || !order.paid_at) failed.push('order_not_paid');
     if (order.transaction_id !== event.transactionId) failed.push('order_transaction_mismatch');
-    if (order.decision_id && order.decision_id !== event.caseId) failed.push('order_case_mismatch');
+    // The persisted case (when one can be determined) must be the one the event names. When none can
+    // be determined the event is not rejected for it, but its caseId is not used (see caseAttribution).
+    if (attributed.caseId && attributed.caseId !== event.caseId) failed.push('order_case_mismatch');
     if (!order.razorpay_payment_id || order.razorpay_payment_id !== claimed.razorpayPaymentId) failed.push('payment_id_mismatch');
     if (!transaction || order.merchant_id !== transaction.merchantId) failed.push('merchant_mismatch');
 
@@ -103,8 +157,8 @@ export function evaluateRecoveredProvenance({ event, transaction, decision, orde
       && (details.currency === undefined || details.currency === order.currency);
     if (!currencyOk) failed.push('currency_mismatch');
 
-    const verifiedDelivery = webhookDeliveries.find((w) => VERIFIED_SUCCESS_EVENTS.includes(w.event)
-      && (w.merchant_id == null || w.merchant_id === order.merchant_id));
+    verifiedDelivery = webhookDeliveries.find((w) => VERIFIED_SUCCESS_EVENTS.includes(w.event)
+      && (w.merchant_id == null || w.merchant_id === order.merchant_id)) || null;
     if (!verifiedDelivery) failed.push('no_verified_webhook');
   }
 
@@ -115,8 +169,20 @@ export function evaluateRecoveredProvenance({ event, transaction, decision, orde
     reason: verified
       ? 'Recovered outcome matches a paid Razorpay order confirmed by a verified webhook.'
       : `Recovered outcome rejected: no matching verified Razorpay payment (${failed.join(', ')}). The payment was not marked recovered.`,
+    caseAttribution: attributed.caseId
+      ? { attributed: true, caseId: attributed.caseId, source: attributed.source }
+      : { attributed: false, caseId: null, source: null, reason: attributed.reason || 'not_resolved', claimedCaseId: event?.caseId ?? null },
+    // Every value here is read from the persisted, locked rows (never from the event).
     provenance: verified
-      ? { razorpayOrderId: order.razorpay_order_id, razorpayPaymentId: order.razorpay_payment_id, amountMinor: Number(order.amount), currency: order.currency, merchantId: order.merchant_id }
+      ? {
+        razorpayOrderId: order.razorpay_order_id,
+        razorpayPaymentId: order.razorpay_payment_id,
+        amountMinor: Number(order.amount),
+        currency: order.currency,
+        merchantId: order.merchant_id,
+        webhookEventId: verifiedDelivery.event_id ?? null,
+        webhookEvent: verifiedDelivery.event,
+      }
       : null,
   };
 }

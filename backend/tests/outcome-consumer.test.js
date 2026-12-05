@@ -56,9 +56,12 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
       failureReason: 'bank_outage',
     });
 
+    // The case's persisted final action is the recovery message whose link the customer paid through;
+    // its earlier attempt_recovery action never ran (pending).
     const decision = await createDecision({
       transactionId: transaction.id,
       recommendedAction: 'attempt_recovery',
+      finalAction: 'send_recovery_message',
       guardrailResult: 'ALLOW',
       status: 'executed',
       reasoning: 'Transient network glitch; immediate retry allowed',
@@ -69,6 +72,12 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
       toolName: 'attempt_recovery',
       toolParams: { amount: 4999.00 },
       status: 'pending',
+    });
+    const messageAction = await createAction({
+      decisionId: decision.id,
+      toolName: 'send_recovery_message',
+      toolParams: { channel: 'email' },
+      status: 'success',
     });
 
     const eventId = crypto.randomUUID();
@@ -111,9 +120,18 @@ describe('Step 5: Outcome Consumer & Atomic PostgreSQL Reconciliation Tests', ()
     const updatedDecision = await getDecisionById(decision.id);
     assert.strictEqual(updatedDecision.decision.status, 'executed');
 
+    // The payment is linked to the case's persisted final action, which had already succeeded; the
+    // attempt_recovery action that never ran is not marked successful.
     const updatedActions = await getActionsByDecisionId(decision.id);
-    assert.strictEqual(updatedActions[0].status, 'success');
-    assert.strictEqual(updatedActions[0].result.outcome, 'recovered');
+    assert.strictEqual(updatedActions.length, 2);
+    const linked = updatedActions.find((a) => a.id === messageAction.id);
+    assert.strictEqual(linked.status, 'success');
+    assert.strictEqual(linked.result.paymentReconciliation.outcome, 'recovered');
+    assert.strictEqual(linked.result.paymentReconciliation.outcomeEventId, eventId);
+    assert.strictEqual(linked.result.paymentReconciliation.razorpayPaymentId, outcomePayload.details.razorpayPaymentId);
+    const neverRan = updatedActions.find((a) => a.id === action.id);
+    assert.strictEqual(neverRan.status, 'pending');
+    assert.strictEqual(neverRan.result?.outcome, undefined);
 
     const messagesList = await getMessagesByTransactionId(transaction.id);
     assert.ok(messagesList.length > 0);

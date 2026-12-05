@@ -697,17 +697,29 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
           transactionId: tx.id,
           status: 'pending',
           recommendedAction: 'attempt_recovery',
+          // The persisted final action: the recovery message whose link the customer paid through.
+          finalAction: 'send_recovery_message',
           guardrailResult: 'ALLOW',
           reasoning: 'Atomic reconciliation test',
         })
         .returning();
 
+      // An attempt_recovery action that never ran, then the recovery message that was sent.
       const [action] = await db
         .insert(actions)
         .values({
           decisionId: decision.id,
           toolName: 'attempt_recovery',
           status: 'pending',
+        })
+        .returning();
+      const [messageAction] = await db
+        .insert(actions)
+        .values({
+          decisionId: decision.id,
+          toolName: 'send_recovery_message',
+          status: 'success',
+          result: { sent: true },
         })
         .returning();
 
@@ -746,10 +758,18 @@ describe('Step 8: Comprehensive Pipeline Failure & Resilience Tests', () => {
       const [updatedDec] = await db.select().from(decisions).where(eq(decisions.id, decision.id)).limit(1);
       assert.strictEqual(updatedDec.status, 'executed');
 
-      // Verify Action updated
-      const [updatedAct] = await db.select().from(actions).where(eq(actions.id, action.id)).limit(1);
+      // Verify Action reconciled: the payment is linked to the persisted final action (already
+      // successful); the event's toolOutput is not merged; the attempt_recovery that never ran is not
+      // marked successful.
+      const [updatedAct] = await db.select().from(actions).where(eq(actions.id, messageAction.id)).limit(1);
       assert.strictEqual(updatedAct.status, 'success');
-      assert.strictEqual(updatedAct.result?.outcome, 'recovered');
+      assert.strictEqual(updatedAct.result?.paymentReconciliation?.outcome, 'recovered');
+      assert.strictEqual(updatedAct.result?.paymentReconciliation?.outcomeEventId, outcomePayload.eventId);
+      assert.strictEqual(updatedAct.result?.sent, true);
+      assert.strictEqual(updatedAct.result?.paymentId, undefined, 'event toolOutput is not trusted');
+      const [neverRan] = await db.select().from(actions).where(eq(actions.id, action.id)).limit(1);
+      assert.strictEqual(neverRan.status, 'pending');
+      assert.strictEqual(neverRan.result?.outcome, undefined);
 
       // Verify Message/Audit recorded
       const msgRecords = await db.select().from(messages).where(eq(messages.transactionId, tx.id));
