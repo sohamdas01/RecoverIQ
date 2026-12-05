@@ -5,6 +5,7 @@ Phase 5 - Step 3: Agent 2 Recovery Executor
 
 import os
 import json
+import logging
 import time
 from typing import Dict, Any, Optional
 
@@ -15,6 +16,8 @@ from agents.schemas import (
     validate_action_parameters,
 )
 from prompts.recovery_executor import RECOVERY_EXECUTOR_SYSTEM_PROMPT
+
+logger = logging.getLogger("recoveriq.genai.recovery_executor")
 
 
 class RecoveryExecutorAgent:
@@ -43,14 +46,16 @@ class RecoveryExecutorAgent:
                 validated_input = raw_input
             else:
                 validated_input = RecoveryExecutorInput.model_validate(raw_input)
-        except Exception as e:
-            # Fallback for invalid input: Safe human escalation
+        except Exception:
+            # Fallback for invalid input: Safe human escalation. The validation details stay in the
+            # server log; the rationale is returned to the caller and stored on the case.
+            logger.warning("Invalid action planner input schema", exc_info=True)
             latency_ms = int((time.time() - start_time) * 1000)
             return RecoveryExecutorOutput(
                 proposedAction=RecoveryActionEnum.ESCALATE_TO_HUMAN,
                 confidence=0.10,
                 reasonCodes=["INVALID_EXECUTOR_INPUT_SCHEMA"],
-                rationale=f"Invalid action planner input schema: {str(e)}",
+                rationale="Invalid action planner input schema; the case needs human review.",
                 parameters={"priority": "high", "reason": "input_validation_failure"},
                 metadata={
                     "agentName": "RecoveryExecutor",

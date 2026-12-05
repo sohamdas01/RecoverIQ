@@ -5,6 +5,8 @@ Phase 5 - Step 3: Multi-Agent Architecture (Agent 1: Analyst & Agent 2: Executor
 
 import os
 import hmac
+import logging
+import uuid
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Header, Depends, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -97,6 +99,24 @@ async def verify_internal_token(
         )
     return token
 
+logger = logging.getLogger("recoveriq.genai")
+
+
+def internal_error(operation: str) -> HTTPException:
+    """
+    A 500 for an unexpected failure while handling `operation`. Call it from an `except` block: the
+    exception, with its stack trace, goes to the server log only; the client gets a generic message
+    and a reference id that matches the log line, never the exception text (which can carry internal
+    paths, configuration, request data or model-provider error details).
+    """
+    reference = uuid.uuid4().hex[:12]
+    logger.exception("%s failed (reference %s)", operation, reference)
+    return HTTPException(
+        status_code=500,
+        detail=f"{operation} error: the request could not be processed (reference {reference}).",
+    )
+
+
 # Initialize Autonomous Agents
 recovery_analyst = RecoveryAnalystAgent()
 recovery_executor = RecoveryExecutorAgent()
@@ -156,8 +176,8 @@ async def ask_recoveriq_internal(payload: AskRecoverIQInput):
     try:
         result = ask_engine.answer(payload)
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ask RecoverIQ processing error: {str(e)}")
+    except Exception:
+        raise internal_error("Ask RecoverIQ processing")
 
 
 @app.post("/internal/recovery/analyze", response_model=RecoveryAnalystOutput, dependencies=[Depends(verify_internal_token)])
@@ -169,8 +189,8 @@ async def analyze_recovery_internal(payload: RecoveryAnalystInput):
     try:
         result = await recovery_analyst.analyze(payload)
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Agent 1 analysis error: {str(e)}")
+    except Exception:
+        raise internal_error("Agent 1 analysis")
 
 
 @app.post("/internal/recovery/plan", response_model=RecoveryExecutorOutput, dependencies=[Depends(verify_internal_token)])
@@ -183,8 +203,8 @@ async def plan_recovery_internal(payload: RecoveryExecutorInput):
     try:
         result = await recovery_executor.plan(payload)
         return result
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Agent 2 planning error: {str(e)}")
+    except Exception:
+        raise internal_error("Agent 2 planning")
 
 
 @app.post("/analyze", dependencies=[Depends(verify_internal_token)])
@@ -243,8 +263,8 @@ async def analyze_legacy(raw_payload: Dict[str, Any]):
             "agent1": analyst_output,
             "agent2": executor_output,
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise internal_error("Recovery analysis")
 
 
 if __name__ == "__main__":

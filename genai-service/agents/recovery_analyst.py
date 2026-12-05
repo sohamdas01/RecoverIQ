@@ -5,6 +5,7 @@ Phase 5 - Step 2: Agent 1 Recovery Analyst
 
 import os
 import json
+import logging
 import time
 from typing import Dict, Any, Optional
 
@@ -16,6 +17,8 @@ from agents.schemas import (
 )
 from prompts.recovery_analyst import RECOVERY_ANALYST_SYSTEM_PROMPT
 from rag.playbook_retriever import PlaybookRetriever
+
+logger = logging.getLogger("recoveriq.genai.recovery_analyst")
 
 
 class RecoveryAnalystAgent:
@@ -45,13 +48,15 @@ class RecoveryAnalystAgent:
                 validated_input = raw_input
             else:
                 validated_input = RecoveryAnalystInput.model_validate(raw_input)
-        except Exception as e:
-            # Fallback for invalid input: Safe human escalation
+        except Exception:
+            # Fallback for invalid input: Safe human escalation. The validation details stay in the
+            # server log; the rationale is returned to the caller and stored on the case.
+            logger.warning("Invalid recovery analyst input schema", exc_info=True)
             return RecoveryAnalystOutput(
                 recommendation=RecoveryActionEnum.ESCALATE_TO_HUMAN,
                 confidence=0.10,
                 reasonCodes=["INVALID_INPUT_SCHEMA"],
-                rationale=f"Invalid recovery analyst input schema: {str(e)}",
+                rationale="Invalid recovery analyst input schema; the case needs human review.",
                 suggestedParameters={"priority": "high", "reason": "input_validation_failure"},
                 metadata={
                     "agentName": "RecoveryAnalyst",
