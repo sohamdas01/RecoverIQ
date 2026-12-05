@@ -35,7 +35,7 @@ export async function executeSendRecoveryMessage(params) {
   });
 
   // 2. Persist recovery link in DB
-  await createRecoveryLink({
+  const link = await createRecoveryLink({
     transactionId: transaction.id,
     token,
     expiresAt,
@@ -59,7 +59,9 @@ export async function executeSendRecoveryMessage(params) {
     },
   });
 
-  console.log(`[Tool: send_recovery_message] Recovery link created for customer ${customer.email}: ${recoveryUrl}`);
+  // Identifiers and outcome only: the URL carries the bearer token that opens the payment page, and the
+  // email is personal data; neither belongs in logs.
+  console.log(`[Tool: send_recovery_message] Recovery link created (transaction ${transaction.id}, link ${link?.id || 'unknown'}, message ${messageRecord.id}, channel ${channel}, expires ${expiresAt.toISOString()})`);
 
   return {
     sent: true,
