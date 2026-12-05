@@ -156,6 +156,57 @@ async function findPaymentReconciliationAudit(tx, { transactionId, razorpayPayme
 }
 
 /**
+ * Transaction metadata keys an outcome reconciliation owns. Read back by the application:
+ * recoveredAmount (revenue figures, tests), lastOutcomeEventId and lastOutcomeType (ask.service's
+ * payment-history explanation); lastReconciledAt is the matching timestamp. Each value comes from the
+ * schema-validated event envelope (UUID eventId, enum eventType), the server clock, or persisted state.
+ */
+export const OUTCOME_METADATA_KEYS = Object.freeze(['recoveredAmount', 'lastOutcomeEventId', 'lastOutcomeType', 'lastReconciledAt']);
+
+/**
+ * Payment facts a recovered outcome records, all read from the verified, persisted Razorpay rows
+ * (payment-provenance.js), never from the event.
+ */
+export const VERIFIED_PAYMENT_METADATA_KEYS = Object.freeze([
+  'source', 'webhookEvent', 'webhookEventId', 'razorpayOrderId', 'razorpayPaymentId', 'amount', 'currency',
+]);
+
+/**
+ * P2-3: the keys an outcome reconciliation writes into transactions.metadata (merged over the existing
+ * metadata, which is otherwise left exactly as stored).
+ *
+ * The event's details are never merged. They are a free-form record supplied by the event's publisher,
+ * and nothing reads them back from the transaction; merged, they could overwrite fields that trusted
+ * writers own (razorpayPaymentId/razorpayOrderId and the payment error from the Razorpay webhook,
+ * recoveredVia, checkoutPaid, fraudFlag read by the policy guardrail and the GenAI agents), add
+ * prototype-related keys (__proto__, constructor) or nested structures, and make every write as large
+ * as the event. The patch is a fixed set of keys with scalar values, so it is deterministic and bounded:
+ *  - every outcome: OUTCOME_METADATA_KEYS. A non-recovered outcome keeps the stored recoveredAmount
+ *    (unchanged revenue logic);
+ *  - a recovered outcome, in addition: VERIFIED_PAYMENT_METADATA_KEYS from its verified provenance
+ *    (unchanged recovered-outcome handling).
+ *
+ * @param {Object} p
+ * @param {Object} p.event                      the schema-validated outcome event
+ * @param {Object|null} p.existingMetadata      the row-locked transaction's stored metadata
+ * @param {Object|null} [p.verifiedPaymentDetails] verified payment facts (recovered outcomes only)
+ * @param {number} [p.recoveredAmount]          verified amount (recovered outcomes only)
+ * @param {string} p.reconciledAt               ISO timestamp from the server clock
+ * @returns {Object} the patch (own, enumerable, scalar-valued keys only)
+ */
+export function buildOutcomeMetadataPatch({ event, existingMetadata, verifiedPaymentDetails = null, recoveredAmount = 0, reconciledAt }) {
+  const patch = {};
+  if (verifiedPaymentDetails) {
+    for (const key of VERIFIED_PAYMENT_METADATA_KEYS) patch[key] = verifiedPaymentDetails[key] ?? null;
+  }
+  patch.recoveredAmount = verifiedPaymentDetails ? recoveredAmount : (existingMetadata?.recoveredAmount || 0);
+  patch.lastOutcomeEventId = event.eventId;
+  patch.lastOutcomeType = event.eventType;
+  patch.lastReconciledAt = reconciledAt;
+  return patch;
+}
+
+/**
  * A 'recovered' outcome with no verified Razorpay payment behind it (see payment-provenance.js).
  * Its reconciliation transaction has rolled back, so the payment, case, action and revenue are exactly
  * as they were. Following the consumer's DLQ conventions:
@@ -768,18 +819,21 @@ export async function processOutcomeMessage({ topic, partition, message, consume
               ...(isRecovered ? { reconciledActionId: targetAction?.id || null } : {}),
             };
 
-            // 6a. Update Transaction Record
+            // 6a. Update Transaction Record. Only the approved keys (buildOutcomeMetadataPatch) are
+            // written over the stored metadata; the event's details are never merged into it (P2-3).
             await tx
               .update(transactions)
               .set({
                 status: newTransactionStatus,
                 metadata: {
                   ...(baseTx.metadata || {}),
-                  ...outcomeDetails,
-                  recoveredAmount: isRecovered ? recoveredAmount : (baseTx.metadata?.recoveredAmount || 0),
-                  lastOutcomeEventId: event.eventId,
-                  lastOutcomeType: event.eventType,
-                  lastReconciledAt: new Date().toISOString(),
+                  ...buildOutcomeMetadataPatch({
+                    event,
+                    existingMetadata: baseTx.metadata,
+                    verifiedPaymentDetails,
+                    recoveredAmount,
+                    reconciledAt: new Date().toISOString(),
+                  }),
                 },
                 updatedAt: new Date(),
               })
