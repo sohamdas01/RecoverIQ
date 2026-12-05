@@ -40,6 +40,7 @@ import metricsRoutes from '../api/routes/metrics.routes.js';
 import { closeDatabasePool } from '../db/index.js';
 import { disconnectRedis } from '../redis/redis.client.js';
 import { disconnectKafka } from '../kafka/kafka.client.js';
+import { createDefaultMerchantUser, bearer } from './helpers/auth-fixtures.js';
 
 describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
   let app;
@@ -47,8 +48,11 @@ describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
   let BASE_URL;
   let testRegistry;
   let testMetrics;
+  // GET /metrics is restricted to platform operators (see api/routes/metrics.routes.js).
+  let platformAuth;
 
   before(async () => {
+    platformAuth = { headers: bearer((await createDefaultMerchantUser('platform_admin')).token) };
     testRegistry = new MetricsRegistry();
     testMetrics = new MetricsService(testRegistry);
 
@@ -314,7 +318,7 @@ describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
   // =========================================================================
   describe('C. Prometheus Metrics Endpoint (GET /metrics)', () => {
     it('returns HTTP 200 with standard Prometheus Content-Type', async () => {
-      const res = await axios.get(`${BASE_URL}/metrics`);
+      const res = await axios.get(`${BASE_URL}/metrics`, platformAuth);
 
       assert.strictEqual(res.status, 200);
       assert.ok(
@@ -328,7 +332,7 @@ describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
     });
 
     it('exposes all core production metric definitions with HELP and TYPE lines', async () => {
-      const res = await axios.get(`${BASE_URL}/metrics`);
+      const res = await axios.get(`${BASE_URL}/metrics`, platformAuth);
       const body = res.data;
 
       const expectedMetrics = [
@@ -374,7 +378,7 @@ describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
       testMetrics.recordPolicyEvaluation('ALLOW', 'v1', 0.002);
       testMetrics.recordRecoveryPipeline('recovered', 'attempt_recovery', 0.12);
 
-      const res = await axios.get(`${BASE_URL}/metrics`);
+      const res = await axios.get(`${BASE_URL}/metrics`, platformAuth);
       const lines = res.data.split('\n');
 
       let foundPolicyEvaluation = false;
@@ -397,6 +401,90 @@ describe('Phase 6 - Step 2: Metrics, Health Checks & Readiness Probes', () => {
 
       assert.ok(foundPolicyEvaluation, 'Expected policy_evaluations_total series in metrics text');
       assert.ok(foundRecoveryExecution, 'Expected recovery_pipeline_executions_total series in metrics text');
+    });
+  });
+
+  // =========================================================================
+  // Section C2: /metrics access control (platform operators only; probes stay public)
+  // =========================================================================
+  describe('C2. /metrics is not public', () => {
+    const getMetrics = (headers = {}) => axios.get(`${BASE_URL}/metrics`, { headers, validateStatus: () => true });
+    const assertNoMetricData = (res) => {
+      const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      assert.ok(!body.includes('# HELP') && !body.includes('# TYPE'), 'no exposition text');
+      assert.ok(!body.includes('http_requests_total') && !body.includes('recovery_pipeline_executions_total'), 'no metric names');
+    };
+
+    it('rejects a request without credentials (401) and returns no metric data', async () => {
+      testMetrics.recordPolicyEvaluation('ALLOW', 'v1', 0.001);
+      const res = await getMetrics();
+      assert.strictEqual(res.status, 401);
+      assertNoMetricData(res);
+    });
+
+    it('rejects malformed and invalid tokens (401)', async () => {
+      for (const authorization of ['Basic YWRtaW46YWRtaW4=', 'Bearer', 'Bearer not-a-real-token']) {
+        const res = await getMetrics({ Authorization: authorization });
+        assert.strictEqual(res.status, 401, authorization);
+        assertNoMetricData(res);
+      }
+    });
+
+    it('rejects every merchant role, including merchant admins (403)', async () => {
+      for (const role of ['viewer', 'reviewer', 'admin']) {
+        const { token } = await createDefaultMerchantUser(role);
+        const res = await getMetrics(bearer(token));
+        assert.strictEqual(res.status, 403, role);
+        assertNoMetricData(res);
+      }
+    });
+
+    it('rejects a disabled platform operator (401)', async () => {
+      const { createTestUser, DEFAULT_MERCHANT_ID } = await import('./helpers/auth-fixtures.js');
+      const { token } = await createTestUser({ merchantId: DEFAULT_MERCHANT_ID, role: 'platform_admin', status: 'disabled' });
+      const res = await getMetrics(bearer(token));
+      assert.strictEqual(res.status, 401);
+      assertNoMetricData(res);
+    });
+
+    it('serves the metrics to an active platform operator', async () => {
+      testMetrics.recordPolicyEvaluation('ALLOW', 'v1', 0.001);
+      const res = await getMetrics(platformAuth.headers);
+      assert.strictEqual(res.status, 200);
+      assert.ok(res.data.includes('policy_evaluations_total'));
+    });
+
+    it('liveness and readiness probes stay public', async () => {
+      const live = await axios.get(`${BASE_URL}/health/live`, { validateStatus: () => true });
+      assert.strictEqual(live.status, 200);
+      app.locals.healthOptions = {
+        pgChecker: async () => ({ rowCount: 1 }),
+        redisChecker: async () => 'PONG',
+        kafkaChecker: async () => ({ status: 'healthy', brokers: ['redpanda:19092'], topics: ['payment-events'] }),
+      };
+      const ready = await axios.get(`${BASE_URL}/health/ready`, { validateStatus: () => true });
+      assert.strictEqual(ready.status, 200, 'readiness answered without credentials');
+      assert.strictEqual(ready.data.status, 'ok');
+    });
+
+    it('the production app mounts /metrics behind the same check', async () => {
+      const { createApp } = await import('../app.js');
+      const prodServer = await new Promise((resolve) => {
+        const s = createApp().listen(0, () => resolve(s));
+      });
+      try {
+        const url = `http://localhost:${prodServer.address().port}`;
+        const anon = await axios.get(`${url}/metrics`, { validateStatus: () => true });
+        assert.strictEqual(anon.status, 401);
+        assertNoMetricData(anon);
+        const ok = await axios.get(`${url}/metrics`, { ...platformAuth, validateStatus: () => true });
+        assert.strictEqual(ok.status, 200);
+        assert.ok(ok.data.includes('# TYPE'));
+        const live = await axios.get(`${url}/health/live`, { validateStatus: () => true });
+        assert.strictEqual(live.status, 200);
+      } finally {
+        await new Promise((resolve) => prodServer.close(resolve));
+      }
     });
   });
 

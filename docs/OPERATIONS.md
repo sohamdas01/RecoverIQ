@@ -115,8 +115,10 @@ Expected response (`HTTP 200 OK`):
 
 The backend exposes an in-memory Prometheus-compatible exposition format endpoint at `GET /metrics` (`Content-Type: text/plain; version=0.0.4; charset=utf-8`).
 
+The metrics cover every merchant, so the endpoint requires a bearer token for an active user with the `platform_admin` role (the same check as the DLQ admin endpoints). Requests without a token get `401`; merchant roles (`viewer`, `reviewer`, `admin`) get `403`. The `/health` probes stay public.
+
 ```bash
-curl -s http://localhost:4000/metrics
+curl -s -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" http://localhost:4000/metrics
 ```
 
 #### Core Metrics Catalog
