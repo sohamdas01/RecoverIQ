@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test src/lib/safe-redirect.test.mjs src/lib/format.test.mjs src/lib/idempotency.test.mjs src/lib/case-query.test.mjs src/lib/drawer.test.mjs src/lib/focus-return.test.mjs src/lib/currency-metrics.test.mjs"
+    "test": "node --test src/lib/safe-redirect.test.mjs src/lib/format.test.mjs src/lib/idempotency.test.mjs src/lib/case-query.test.mjs src/lib/drawer.test.mjs src/lib/focus-return.test.mjs src/lib/currency-metrics.test.mjs src/lib/modify-actions.test.mjs"
   },
   "dependencies": {
     "firebase": "^13.2.0",

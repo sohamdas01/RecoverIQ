@@ -8,6 +8,13 @@ import AskRecoverIQPanel from '@/components/AskRecoverIQPanel';
 import { useAuth } from '@/components/AuthProvider';
 import { fetchCaseExplanation, approveCase, rejectCase, modifyCase } from '@/lib/api';
 import {
+  MODIFY_ACTIONS,
+  DEFAULT_MODIFY_ACTION,
+  MESSAGE_CHANNELS,
+  DEFAULT_MESSAGE_CHANNEL,
+  buildModifiedParams,
+} from '@/lib/modify-actions';
+import {
   actionLabel,
   formatDateTime,
   formatMoney,
@@ -160,12 +167,9 @@ export default function CaseDetailPage({ params }) {
   const [rejectReason, setRejectReason] = useState('');
   const [showModifyModal, setShowModifyModal] = useState(false);
 
-  // Supported bounded parameters for modification
-  const [modifiedAction, setModifiedAction] = useState('RETRY_WITH_DISCOUNT');
-  const [modifiedDiscount, setModifiedDiscount] = useState('10');
-  const [modifiedChannel, setModifiedChannel] = useState('email');
-  const [modifiedDelay, setModifiedDelay] = useState('2');
-  const [modifiedGateway, setModifiedGateway] = useState('stripe_backup');
+  // Actions the backend accepts for a change (see lib/modify-actions.js)
+  const [modifiedAction, setModifiedAction] = useState(DEFAULT_MODIFY_ACTION);
+  const [modifiedChannel, setModifiedChannel] = useState(DEFAULT_MESSAGE_CHANNEL);
   const [modifyReason, setModifyReason] = useState('');
   const [modifyValidationErr, setModifyValidationErr] = useState(null);
 
@@ -251,29 +255,12 @@ export default function CaseDetailPage({ params }) {
       return;
     }
 
-    const modifiedParams = {};
-    if (modifiedAction === 'RETRY_WITH_DISCOUNT') {
-      const disc = parseInt(modifiedDiscount, 10);
-      if (isNaN(disc) || disc < 5 || disc > 30) {
-        setModifyValidationErr('Discount percentage must be between 5% and 30%.');
-        return;
-      }
-      modifiedParams.discount_percent = disc;
-      modifiedParams.channel = modifiedChannel;
-    } else if (modifiedAction === 'SWITCH_GATEWAY') {
-      if (!modifiedGateway) {
-        setModifyValidationErr('A fallback payment gateway must be selected.');
-        return;
-      }
-      modifiedParams.fallback_gateway = modifiedGateway;
-    } else if (modifiedAction === 'SCHEDULE_RETRY') {
-      const delay = parseInt(modifiedDelay, 10);
-      if (isNaN(delay) || delay < 1 || delay > 72) {
-        setModifyValidationErr('Retry delay must be between 1 and 72 hours.');
-        return;
-      }
-      modifiedParams.delay_hours = delay;
+    const built = buildModifiedParams(modifiedAction, { channel: modifiedChannel });
+    if (built.error) {
+      setModifyValidationErr(built.error);
+      return;
     }
+    const modifiedParams = built.params;
 
     setActionLoading(true);
     setFeedback(null);
@@ -802,46 +789,20 @@ export default function CaseDetailPage({ params }) {
             <label className="block">
               <span className={labelText}>Action</span>
               <select value={modifiedAction} onChange={(e) => setModifiedAction(e.target.value)} className={`${field} mt-2`}>
-                <option value="RETRY_WITH_DISCOUNT">Retry with a discount</option>
-                <option value="SWITCH_GATEWAY">Switch to a fallback gateway</option>
-                <option value="SCHEDULE_RETRY">Schedule a later retry</option>
-                <option value="REQUEST_NEW_PAYMENT_METHOD">Ask for a new payment method</option>
-                <option value="OFFER_ALTERNATIVE_GATEWAY">Offer an alternative gateway</option>
+                {MODIFY_ACTIONS.map((a) => (
+                  <option key={a.value} value={a.value}>{a.label}</option>
+                ))}
               </select>
             </label>
 
-            {modifiedAction === 'RETRY_WITH_DISCOUNT' && (
-              <div className="grid grid-cols-2 gap-4">
-                <label className="block">
-                  <span className={labelText}>Discount (5–30%)</span>
-                  <input type="number" min="5" max="30" value={modifiedDiscount} onChange={(e) => setModifiedDiscount(e.target.value)} className={`${field} mt-2`} />
-                </label>
-                <label className="block">
-                  <span className={labelText}>Channel</span>
-                  <select value={modifiedChannel} onChange={(e) => setModifiedChannel(e.target.value)} className={`${field} mt-2`}>
-                    <option value="email">Email</option>
-                    <option value="sms">SMS</option>
-                    <option value="in_app">In-app</option>
-                  </select>
-                </label>
-              </div>
-            )}
-
-            {modifiedAction === 'SWITCH_GATEWAY' && (
+            {modifiedAction === 'send_recovery_message' && (
               <label className="block">
-                <span className={labelText}>Fallback gateway</span>
-                <select value={modifiedGateway} onChange={(e) => setModifiedGateway(e.target.value)} className={`${field} mt-2`}>
-                  <option value="stripe_backup">Stripe backup</option>
-                  <option value="razorpay">Razorpay</option>
-                  <option value="adyen">Adyen secondary</option>
+                <span className={labelText}>Send the link by</span>
+                <select value={modifiedChannel} onChange={(e) => setModifiedChannel(e.target.value)} className={`${field} mt-2`}>
+                  {MESSAGE_CHANNELS.map((c) => (
+                    <option key={c.value} value={c.value}>{c.label}</option>
+                  ))}
                 </select>
-              </label>
-            )}
-
-            {modifiedAction === 'SCHEDULE_RETRY' && (
-              <label className="block">
-                <span className={labelText}>Delay (1–72 hours)</span>
-                <input type="number" min="1" max="72" value={modifiedDelay} onChange={(e) => setModifiedDelay(e.target.value)} className={`${field} mt-2`} />
               </label>
             )}
 
