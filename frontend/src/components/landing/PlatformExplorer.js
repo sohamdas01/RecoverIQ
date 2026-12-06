@@ -28,7 +28,7 @@ const FAILURE_PATH = [
 ];
 
 const LINK_STEPS = [
-  ['Link sent', 'failed · awaiting_customer', 'bg-hold-deep'],
+  ['Recovery link created', 'failed · awaiting_customer', 'bg-hold-deep'],
   ['Customer pays', 'recovered', 'bg-signal-deep'],
   ['Link reused', 'refused · already used', 'bg-stop-deep'],
 ];

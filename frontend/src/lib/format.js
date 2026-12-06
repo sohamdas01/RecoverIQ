@@ -40,6 +40,24 @@ export function actionLabel(action) {
   return ACTION_LABELS[action] || humanize(action);
 }
 
+const CHANNEL_NAMES = { email: 'email', sms: 'SMS', whatsapp: 'WhatsApp' };
+
+/**
+ * How to describe an action that ran: `${prefix}${label}${suffix}` (label is the emphasised part).
+ * send_recovery_message only creates the recovery link and its records; no email, SMS or WhatsApp
+ * message is delivered, so it never reads as "sent" and the chosen channel is marked as not sent.
+ */
+export function executedActionParts(toolName, channel) {
+  if (toolName === 'send_recovery_message') {
+    return {
+      prefix: '',
+      label: 'Recovery link created',
+      suffix: channel ? ` · no ${CHANNEL_NAMES[channel] || channel} message was sent` : '',
+    };
+  }
+  return { prefix: 'Ran ', label: actionLabel(toolName), suffix: channel ? ` over ${channel}` : '' };
+}
+
 export function reasonLabel(reason) {
   if (!reason) return 'Unknown';
   return REASON_LABELS[reason] || humanize(reason);
@@ -188,7 +206,7 @@ export function deriveOutcome(decision = {}, transaction = {}) {
     return { key: 'escalated', label: 'Escalated', tone: 'hold' };
   }
   if (txStatus === 'abandoned') return { key: 'closed', label: 'Closed', tone: 'muted' };
-  if (action === 'send_recovery_message') return { key: 'progress', label: 'Link sent', tone: 'neutral' };
+  if (action === 'send_recovery_message') return { key: 'progress', label: 'Recovery link created', tone: 'neutral' };
   if (action === 'schedule_retry') return { key: 'progress', label: 'Retry scheduled', tone: 'neutral' };
   return { key: 'progress', label: 'In progress', tone: 'neutral' };
 }

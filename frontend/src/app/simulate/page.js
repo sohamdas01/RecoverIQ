@@ -7,7 +7,7 @@ import AuthGuard from '@/components/AuthGuard';
 import Header from '@/components/Header';
 import RazorpayCheckoutSimulator from '@/components/simulate/RazorpayCheckoutSimulator';
 import { Badge, PolicyBadge } from '@/components/StatusBadge';
-import { actionLabel, formatMoney, humanize, methodLabel, reasonLabel, scoreTone, toScore } from '@/lib/format';
+import { actionLabel, executedActionParts, formatMoney, humanize, methodLabel, reasonLabel, scoreTone, toScore } from '@/lib/format';
 
 const POLL_INTERVAL_MS = 1500;
 const POLL_TIMEOUT_MS = 45000;
@@ -69,7 +69,7 @@ function toSimulationResult(transaction, { item, caseData }) {
 const PRESETS = [
   {
     title: 'Card expired',
-    expect: 'Sends a recovery link',
+    expect: 'Creates a recovery link',
     tone: 'signal',
     data: { customerName: 'Aarav Patel', customerEmail: 'aarav.patel@techcorp.in', amount: 2999, paymentMethod: 'card', failureReason: 'card_expired', attemptCount: 1 },
   },
@@ -120,6 +120,7 @@ function Result({ result }) {
   const { transaction, decision, score, playbook, guardrail, executionResult } = result;
   const tone = scoreTone(score);
   const recoveryUrl = executionResult?.output?.recoveryUrl;
+  const executedText = executedActionParts(executionResult?.toolName, executionResult?.output?.channel);
   const toneText = { signal: 'text-signal', hold: 'text-hold', stop: 'text-stop', muted: 'text-muted' }[tone];
 
   return (
@@ -177,7 +178,7 @@ function Result({ result }) {
       {executionResult ? (
         <div className="rounded-xl border border-line p-4">
           <div className="flex items-center justify-between gap-3">
-            <p className="text-sm text-paper">Ran {actionLabel(executionResult.toolName)}</p>
+            <p className="text-sm text-paper">{executedText.prefix}{executedText.label}{executedText.suffix}</p>
             <Badge tone={executionResult.success ? 'signal' : 'stop'}>{executionResult.success ? 'Succeeded' : 'Failed'}</Badge>
           </div>
           {executionResult.output?.outcome && (

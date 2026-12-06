@@ -56,7 +56,7 @@ const STAGES = [
   },
   {
     name: 'Act',
-    output: 'Link sent · awaiting customer',
+    output: 'Recovery link created · awaiting customer',
     points: [
       'One of five bounded tools runs, and nothing else can',
       'The outcome is written back to the case atomically',

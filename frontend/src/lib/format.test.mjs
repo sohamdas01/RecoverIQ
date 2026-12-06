@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OUTCOME_GROUPS, countByOutcome, filterCases, isAwaitingReview, outcomeGroup } from './format.js';
+import { OUTCOME_GROUPS, countByOutcome, deriveOutcome, executedActionParts, filterCases, isAwaitingReview, outcomeGroup } from './format.js';
 
 const c = (id, dec, tx, cust = {}) => ({
   decision: { id, guardrailResult: 'ALLOW', ...dec },
@@ -84,4 +84,25 @@ test('search and policy filter narrow the set, and counts come from exactly the 
 
   // Both filters together.
   assert.deepEqual(filterCases(cases, { search: 'priya', policy: 'ALLOW' }).map((x) => x.decision.id), ['2']);
+});
+
+// send_recovery_message creates the recovery link and its records; it delivers no email, SMS or WhatsApp.
+test('a recovery-link case reads "Recovery link created", never "Link sent"', () => {
+  const outcome = deriveOutcome({ status: 'modified', finalAction: 'send_recovery_message' }, { status: 'failed' });
+  assert.equal(outcome.label, 'Recovery link created');
+  assert.equal(outcome.key, 'progress');
+});
+
+test('executedActionParts: a created recovery link is not described as sent over a channel', () => {
+  const text = (p) => `${p.prefix}${p.label}${p.suffix}`;
+  assert.equal(text(executedActionParts('send_recovery_message', 'email')), 'Recovery link created · no email message was sent');
+  assert.equal(text(executedActionParts('send_recovery_message', 'sms')), 'Recovery link created · no SMS message was sent');
+  assert.equal(text(executedActionParts('send_recovery_message', 'whatsapp')), 'Recovery link created · no WhatsApp message was sent');
+  assert.equal(text(executedActionParts('send_recovery_message')), 'Recovery link created');
+  for (const channel of ['email', 'sms', 'whatsapp', undefined]) {
+    assert.ok(!/Ran |over /.test(text(executedActionParts('send_recovery_message', channel))), String(channel));
+  }
+  // Other actions keep their existing wording.
+  assert.equal(text(executedActionParts('escalate_to_human')), 'Ran Escalate to human');
+  assert.equal(text(executedActionParts('log_outcome')), 'Ran Close case');
 });

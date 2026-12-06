@@ -24,7 +24,7 @@ const CASES = [
     rule: 'RULE_POLICY_CLEAR',
     verdict: 'ALLOW',
     stamp: 'Allowed',
-    result: 'Signed payment link sent. Waiting on the customer.',
+    result: 'Signed payment link created. Waiting on the customer.',
   },
   {
     id: 'bank_outage',

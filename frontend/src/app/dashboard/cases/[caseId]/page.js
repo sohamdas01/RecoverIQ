@@ -12,10 +12,13 @@ import {
   DEFAULT_MODIFY_ACTION,
   MESSAGE_CHANNELS,
   DEFAULT_MESSAGE_CHANNEL,
+  CHANNEL_FIELD_LABEL,
+  CHANNEL_FIELD_NOTE,
   buildModifiedParams,
 } from '@/lib/modify-actions';
 import {
   actionLabel,
+  executedActionParts,
   formatDateTime,
   formatMoney,
   formatTime,
@@ -345,6 +348,7 @@ export default function CaseDetailPage({ params }) {
   const playbooks = agent1.playbookSources || [];
   const toolParams = agent2.parameters || {};
   const recoveryUrl = execution?.result?.recoveryUrl || execution?.recoveryUrl;
+  const executedText = executedActionParts(execution?.toolName, execution?.result?.channel);
   const review = humanReview || (overrides[0] ? { reviewAction: overrides[0].merchantAction, reasoning: overrides[0].merchantReasoning, reviewedAt: overrides[0].createdAt } : null);
   const policyTone = policy.decision === 'ALLOW' ? 'signal' : policy.decision === 'BLOCK' ? 'stop' : policy.decision ? 'hold' : 'neutral';
   const executed = execution && (execution.success || execution.status === 'success');
@@ -550,8 +554,8 @@ export default function CaseDetailPage({ params }) {
       ) : executed ? (
         <div className="space-y-3 text-sm text-paper/85">
           <p>
-            Ran <span className="text-paper">{actionLabel(execution.toolName)}</span>
-            {execution.result?.channel ? ` over ${execution.result.channel}` : ''}
+            {executedText.prefix}<span className="text-paper">{executedText.label}</span>
+            {executedText.suffix}
             {paymentRecovered
               ? ' · the customer paid'
               : execution.result?.outcome
@@ -797,12 +801,13 @@ export default function CaseDetailPage({ params }) {
 
             {modifiedAction === 'send_recovery_message' && (
               <label className="block">
-                <span className={labelText}>Send the link by</span>
+                <span className={labelText}>{CHANNEL_FIELD_LABEL}</span>
                 <select value={modifiedChannel} onChange={(e) => setModifiedChannel(e.target.value)} className={`${field} mt-2`}>
                   {MESSAGE_CHANNELS.map((c) => (
                     <option key={c.value} value={c.value}>{c.label}</option>
                   ))}
                 </select>
+                <p className="mt-1.5 text-xs text-muted">{CHANNEL_FIELD_NOTE}</p>
               </label>
             )}
 

@@ -5,6 +5,8 @@ import {
   DEFAULT_MODIFY_ACTION,
   MESSAGE_CHANNELS,
   DEFAULT_MESSAGE_CHANNEL,
+  CHANNEL_FIELD_LABEL,
+  CHANNEL_FIELD_NOTE,
   buildModifiedParams,
   isModifyAction,
 } from './modify-actions.js';
@@ -43,11 +45,23 @@ test('send_recovery_message sends only a channel the backend allows', () => {
     assert.deepEqual(buildModifiedParams('send_recovery_message', { channel }), { params: { channel } });
   }
   for (const channel of ['in_app', '', undefined, 'EMAIL']) {
-    assert.ok(buildModifiedParams('send_recovery_message', { channel }).error, String(channel));
+    assert.deepEqual(
+      buildModifiedParams('send_recovery_message', { channel }),
+      { error: 'Choose a channel to record: Email, SMS or WhatsApp.' },
+      String(channel),
+    );
   }
 });
 
 test('escalation and closing the case send no parameters', () => {
   assert.deepEqual(buildModifiedParams('escalate_to_human', { channel: 'sms' }), { params: {} });
   assert.deepEqual(buildModifiedParams('log_outcome'), { params: {} });
+});
+
+test('the recovery-link option and channel field do not claim a message is sent', () => {
+  const option = MODIFY_ACTIONS.find((a) => a.value === 'send_recovery_message');
+  assert.equal(option.label, 'Create a recovery link');
+  assert.equal(CHANNEL_FIELD_LABEL, 'Channel to record');
+  assert.equal(CHANNEL_FIELD_NOTE, 'No email, SMS or WhatsApp message is sent.');
+  for (const text of [option.label, CHANNEL_FIELD_LABEL]) assert.ok(!/\bsend/i.test(text), text);
 });
