@@ -215,7 +215,8 @@ export class RecoveryExecutorClient {
       if (params.reason) safe.reason = String(params.reason);
       safe.retryDelayMinutes = Number.isInteger(params.retryDelayMinutes) ? params.retryDelayMinutes : 0;
     } else if (action === 'send_recovery_message') {
-      safe.channel = ['email', 'sms', 'whatsapp'].includes(params.channel) ? params.channel : 'email';
+      // Only email is delivered; any other proposed channel falls back to email, as an invalid one always has.
+      safe.channel = 'email';
       if (params.templateId) safe.templateId = String(params.templateId);
       if (params.customMessage) safe.customMessage = String(params.customMessage).substring(0, 500);
     } else if (action === 'schedule_retry') {

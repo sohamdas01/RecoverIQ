@@ -122,7 +122,7 @@ describe('Human Review Change Action: dashboard options match the backend', () =
   for (const option of MODIFY_ACTIONS) {
     it(`"${option.label}" (${option.value}) is accepted and carried out with the parameters the dashboard sends`, async () => {
       const { tx, decision } = await heldCase();
-      const built = buildModifiedParams(option.value, { channel: 'sms' });
+      const built = buildModifiedParams(option.value, { channel: 'email' });
       assert.ok(built.params, JSON.stringify(built));
 
       // Everything the server logs while the change runs (checked below for sensitive data).
@@ -146,7 +146,7 @@ describe('Human Review Change Action: dashboard options match the backend', () =
       const created = acts.filter((a) => a.tool_name === option.value);
       assert.strictEqual(created.length, 1);
       assert.strictEqual(created[0].status, 'success');
-      if (option.value === 'send_recovery_message') assert.strictEqual(created[0].tool_params.channel, 'sms', 'chosen channel is used');
+      if (option.value === 'send_recovery_message') assert.strictEqual(created[0].tool_params.channel, 'email', 'chosen channel is used');
       assert.ok(!acts.some((a) => a.tool_name === 'attempt_recovery' && a.status === 'success'), 'no direct retry ran');
       assert.notStrictEqual(await txStatus(tx.id), 'recovered', 'no payment was marked recovered');
     });

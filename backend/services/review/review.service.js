@@ -32,6 +32,7 @@ import { decisions } from '../../../drizzle/schema.js';
 import { eq } from 'drizzle-orm';
 import { logger, updateCorrelationContext } from '../logger/index.js';
 import { metrics } from '../metrics/index.js';
+import { SUPPORTED_DELIVERY_CHANNELS } from '../tools/send-recovery-message.tool.js';
 
 const reviewLogger = logger.withComponent('review_service');
 
@@ -900,8 +901,9 @@ export class ReviewService {
    */
   static validateModifiedParameters(action, params) {
     if (action === 'send_recovery_message') {
-      if (params.channel && !['email', 'sms', 'whatsapp'].includes(params.channel)) {
-        const err = new Error(`Invalid channel '${params.channel}'. Allowed channels: email, sms, whatsapp`);
+      // Only email is delivered (send-recovery-message.tool.js); SMS and WhatsApp are refused.
+      if (params.channel && !SUPPORTED_DELIVERY_CHANNELS.includes(params.channel)) {
+        const err = new Error(`Invalid channel '${String(params.channel).slice(0, 40)}'. Recovery links can only be sent by email.`);
         err.statusCode = 400;
         err.code = 'INVALID_PARAMETER';
         throw err;

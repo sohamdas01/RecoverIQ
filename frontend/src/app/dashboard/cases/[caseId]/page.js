@@ -348,7 +348,7 @@ export default function CaseDetailPage({ params }) {
   const playbooks = agent1.playbookSources || [];
   const toolParams = agent2.parameters || {};
   const recoveryUrl = execution?.result?.recoveryUrl || execution?.recoveryUrl;
-  const executedText = executedActionParts(execution?.toolName, execution?.result?.channel);
+  const executedText = executedActionParts(execution?.toolName, execution?.result);
   const review = humanReview || (overrides[0] ? { reviewAction: overrides[0].merchantAction, reasoning: overrides[0].merchantReasoning, reviewedAt: overrides[0].createdAt } : null);
   const policyTone = policy.decision === 'ALLOW' ? 'signal' : policy.decision === 'BLOCK' ? 'stop' : policy.decision ? 'hold' : 'neutral';
   const executed = execution && (execution.success || execution.status === 'success');

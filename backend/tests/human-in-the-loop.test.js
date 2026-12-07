@@ -329,16 +329,16 @@ describe('Phase 5 - Step 5: Human-in-the-Loop Approval Workflow Tests', () => {
         },
       });
 
-      // Merchant modifies action to send_recovery_message with custom SMS message
+      // Merchant modifies action to send_recovery_message with a custom email message
       const modifyResult = await ReviewService.modifyCase(orchResult.decision.id, { system: true,
         reviewerId: 'merchant_cx_lead',
         modifiedAction: 'send_recovery_message',
         modifiedParams: {
-          channel: 'sms',
+          channel: 'email',
           templateId: 'payment_failed_vip_v1',
           customMessage: 'Special VIP link to complete your transaction with 5% discount applied',
         },
-        reasoning: 'Switching from immediate retry to personalized SMS recovery link',
+        reasoning: 'Switching from immediate retry to a personalized email recovery link',
       });
 
       assert.strictEqual(modifyResult.success, true);
@@ -357,7 +357,7 @@ describe('Phase 5 - Step 5: Human-in-the-Loop Approval Workflow Tests', () => {
       assert.strictEqual(humanReview.reviewAction, 'MODIFY');
       assert.strictEqual(humanReview.previousAction, 'attempt_recovery');
       assert.strictEqual(humanReview.modifiedAction, 'send_recovery_message');
-      assert.strictEqual(humanReview.modifiedParams.channel, 'sms');
+      assert.strictEqual(humanReview.modifiedParams.channel, 'email');
     });
 
     it('6. Invalid Parameter / Channel in MODIFY is rejected', async () => {

@@ -120,7 +120,7 @@ function Result({ result }) {
   const { transaction, decision, score, playbook, guardrail, executionResult } = result;
   const tone = scoreTone(score);
   const recoveryUrl = executionResult?.output?.recoveryUrl;
-  const executedText = executedActionParts(executionResult?.toolName, executionResult?.output?.channel);
+  const executedText = executedActionParts(executionResult?.toolName, executionResult?.output);
   const toneText = { signal: 'text-signal', hold: 'text-hold', stop: 'text-stop', muted: 'text-muted' }[tone];
 
   return (

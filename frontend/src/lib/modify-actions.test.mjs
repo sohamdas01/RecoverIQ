@@ -38,16 +38,14 @@ test('the old menu values the backend rejected are gone', () => {
   }
 });
 
-test('send_recovery_message sends only a channel the backend allows', () => {
-  assert.deepEqual(MESSAGE_CHANNELS.map((c) => c.value), ['email', 'sms', 'whatsapp']);
+test('send_recovery_message offers and sends only email (SMS and WhatsApp are not delivered)', () => {
+  assert.deepEqual(MESSAGE_CHANNELS.map((c) => c.value), ['email']);
   assert.equal(DEFAULT_MESSAGE_CHANNEL, 'email');
-  for (const channel of ['email', 'sms', 'whatsapp']) {
-    assert.deepEqual(buildModifiedParams('send_recovery_message', { channel }), { params: { channel } });
-  }
-  for (const channel of ['in_app', '', undefined, 'EMAIL']) {
+  assert.deepEqual(buildModifiedParams('send_recovery_message', { channel: 'email' }), { params: { channel: 'email' } });
+  for (const channel of ['sms', 'whatsapp', 'in_app', '', undefined, 'EMAIL']) {
     assert.deepEqual(
       buildModifiedParams('send_recovery_message', { channel }),
-      { error: 'Choose a channel to record: Email, SMS or WhatsApp.' },
+      { error: 'Recovery links can only be sent by email.' },
       String(channel),
     );
   }
@@ -58,10 +56,10 @@ test('escalation and closing the case send no parameters', () => {
   assert.deepEqual(buildModifiedParams('log_outcome'), { params: {} });
 });
 
-test('the recovery-link option and channel field do not claim a message is sent', () => {
+test('the recovery-link option and channel field describe email delivery and offer nothing else', () => {
   const option = MODIFY_ACTIONS.find((a) => a.value === 'send_recovery_message');
-  assert.equal(option.label, 'Create a recovery link');
-  assert.equal(CHANNEL_FIELD_LABEL, 'Channel to record');
-  assert.equal(CHANNEL_FIELD_NOTE, 'No email, SMS or WhatsApp message is sent.');
-  for (const text of [option.label, CHANNEL_FIELD_LABEL]) assert.ok(!/\bsend/i.test(text), text);
+  assert.equal(option.label, 'Email the customer a recovery link');
+  assert.equal(CHANNEL_FIELD_LABEL, 'Send the link by');
+  assert.equal(CHANNEL_FIELD_NOTE, 'The link is emailed to the customer. SMS and WhatsApp are not available.');
+  assert.ok(!MESSAGE_CHANNELS.some((c) => /sms|whatsapp/i.test(c.value + c.label)));
 });

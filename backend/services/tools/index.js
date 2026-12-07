@@ -83,7 +83,9 @@ export async function executeTool(toolName, params) {
       case 'send_recovery_message': {
         const result = await executeSendRecoveryMessage(params);
         return {
-          success: result.sent,
+          // Succeeds when the recovery link exists. Whether the email was accepted is reported
+          // separately (output.sent, output.delivery), so a refused email never reads as delivered.
+          success: result.linkCreated === true,
           toolName: 'send_recovery_message',
           output: result,
           error: result.error,

@@ -93,16 +93,25 @@ test('a recovery-link case reads "Recovery link created", never "Link sent"', ()
   assert.equal(outcome.key, 'progress');
 });
 
-test('executedActionParts: a created recovery link is not described as sent over a channel', () => {
-  const text = (p) => `${p.prefix}${p.label}${p.suffix}`;
-  assert.equal(text(executedActionParts('send_recovery_message', 'email')), 'Recovery link created · no email message was sent');
-  assert.equal(text(executedActionParts('send_recovery_message', 'sms')), 'Recovery link created · no SMS message was sent');
-  assert.equal(text(executedActionParts('send_recovery_message', 'whatsapp')), 'Recovery link created · no WhatsApp message was sent');
-  assert.equal(text(executedActionParts('send_recovery_message')), 'Recovery link created');
-  for (const channel of ['email', 'sms', 'whatsapp', undefined]) {
-    assert.ok(!/Ran |over /.test(text(executedActionParts('send_recovery_message', channel))), String(channel));
+test('executedActionParts: the email is described only by the provider answer, never assumed sent', () => {
+  const text = (result) => { const p = executedActionParts('send_recovery_message', result); return `${p.prefix}${p.label}${p.suffix}`; };
+  const withDelivery = (status, reason) => ({ channel: 'email', delivery: { provider: 'brevo', status, ...(reason ? { reason } : {}) } });
+  assert.equal(text(withDelivery('accepted')), 'Recovery link created · email accepted for delivery');
+  assert.equal(text(withDelivery('rejected', 'INVALID_CREDENTIALS')), 'Recovery link created · the email could not be sent');
+  assert.equal(text(withDelivery('failed', 'PROVIDER_UNAVAILABLE')), 'Recovery link created · the email could not be sent');
+  assert.equal(text(withDelivery('unconfirmed', 'PROVIDER_TIMEOUT')), 'Recovery link created · email delivery not confirmed');
+  assert.equal(text(withDelivery('not_configured', 'NOT_CONFIGURED')), 'Recovery link created · no email was sent (email delivery is not set up)');
+  assert.equal(text(withDelivery('skipped', 'SIMULATED_RECIPIENT_NOT_ALLOWED')), 'Recovery link created · no email was sent (simulated payment)');
+  assert.equal(text(withDelivery('skipped', 'NO_VALID_RECIPIENT')), 'Recovery link created · no email was sent');
+  // Records from before email delivery existed carry no delivery: nothing was sent.
+  assert.equal(text({ channel: 'email' }), 'Recovery link created · no email message was sent');
+  assert.equal(text({ channel: 'sms' }), 'Recovery link created · no SMS message was sent');
+  assert.equal(text(undefined), 'Recovery link created');
+  for (const result of [withDelivery('accepted'), withDelivery('failed'), { channel: 'email' }, undefined]) {
+    assert.ok(!/Ran |over /.test(text(result)));
   }
   // Other actions keep their existing wording.
-  assert.equal(text(executedActionParts('escalate_to_human')), 'Ran Escalate to human');
-  assert.equal(text(executedActionParts('log_outcome')), 'Ran Close case');
+  assert.equal(`${executedActionParts('escalate_to_human').prefix}${executedActionParts('escalate_to_human').label}`, 'Ran Escalate to human');
+  const close = executedActionParts('log_outcome', {});
+  assert.equal(`${close.prefix}${close.label}${close.suffix}`, 'Ran Close case');
 });

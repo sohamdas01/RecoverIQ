@@ -42,18 +42,36 @@ export function actionLabel(action) {
 
 const CHANNEL_NAMES = { email: 'email', sms: 'SMS', whatsapp: 'WhatsApp' };
 
+// What the email provider did with a recovery-link email (output.delivery of send_recovery_message).
+const EMAIL_DELIVERY_TEXT = {
+  accepted: 'email accepted for delivery',
+  sending: 'email delivery not confirmed',
+  unconfirmed: 'email delivery not confirmed',
+  rejected: 'the email could not be sent',
+  failed: 'the email could not be sent',
+  not_configured: 'no email was sent (email delivery is not set up)',
+};
+
 /**
  * How to describe an action that ran: `${prefix}${label}${suffix}` (label is the emphasised part).
- * send_recovery_message only creates the recovery link and its records; no email, SMS or WhatsApp
- * message is delivered, so it never reads as "sent" and the chosen channel is marked as not sent.
+ * `result` is the action's output. For send_recovery_message the link is always "created"; whether
+ * the email went out comes only from the provider's answer (result.delivery), never from the channel.
  */
-export function executedActionParts(toolName, channel) {
+export function executedActionParts(toolName, result = {}) {
+  const channel = result?.channel;
   if (toolName === 'send_recovery_message') {
-    return {
-      prefix: '',
-      label: 'Recovery link created',
-      suffix: channel ? ` · no ${CHANNEL_NAMES[channel] || channel} message was sent` : '',
-    };
+    const delivery = result?.delivery;
+    let suffix = '';
+    if (delivery?.status) {
+      const text = delivery.status === 'skipped'
+        ? (delivery.reason === 'SIMULATED_RECIPIENT_NOT_ALLOWED' ? 'no email was sent (simulated payment)' : 'no email was sent')
+        : EMAIL_DELIVERY_TEXT[delivery.status] || 'email status unknown';
+      suffix = ` · ${text}`;
+    } else if (channel) {
+      // Recorded before email delivery existed: nothing was sent.
+      suffix = ` · no ${CHANNEL_NAMES[channel] || channel} message was sent`;
+    }
+    return { prefix: '', label: 'Recovery link created', suffix };
   }
   return { prefix: 'Ran ', label: actionLabel(toolName), suffix: channel ? ` over ${channel}` : '' };
 }

@@ -9,6 +9,14 @@ export function isRetrySchedulerEnabled(value) {
   return typeof value === 'string' && value.trim().toLowerCase() === 'true';
 }
 
+/**
+ * Real Brevo email requests are made only when BREVO_EMAIL_ENABLED is explicitly 'true'
+ * (case-insensitive). Missing, empty, 'false' and any other value keep delivery off (fail closed).
+ */
+export function isBrevoEmailEnabled(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'true';
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '4000', 10),
   env: process.env.NODE_ENV || 'development',
@@ -52,6 +60,19 @@ export const config = {
     keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_placeholder_key',
     keySecret: process.env.RAZORPAY_KEY_SECRET || 'rzp_test_placeholder_secret',
     webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET || 'rzp_webhook_secret_placeholder',
+  },
+
+  // Brevo transactional email (recovery links). Unset key or sender = no email is sent.
+  brevo: {
+    // Off unless BREVO_EMAIL_ENABLED=true: a key in .env alone never sends email.
+    emailEnabled: isBrevoEmailEnabled(process.env.BREVO_EMAIL_ENABLED),
+    apiKey: process.env.BREVO_API_KEY || '',
+    senderEmail: process.env.BREVO_SENDER_EMAIL || '',
+    senderName: process.env.BREVO_SENDER_NAME || 'RecoverIQ',
+    // Simulated payments carry made-up customer addresses: they are emailed only when the
+    // recipient is listed here (comma-separated), e.g. your own inbox for a demo.
+    simulationAllowedRecipients: (process.env.BREVO_SIMULATION_ALLOWED_RECIPIENTS || '')
+      .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
   },
 
   // Guardrail & Recovery Policy Thresholds
