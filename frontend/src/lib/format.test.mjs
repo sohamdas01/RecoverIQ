@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { OUTCOME_GROUPS, countByOutcome, deriveOutcome, executedActionParts, filterCases, isAwaitingReview, outcomeGroup } from './format.js';
+import { readFileSync } from 'node:fs';
+import { OUTCOME_GROUPS, countByOutcome, countLabel, deriveOutcome, executedActionParts, filterCases, isAwaitingReview, outcomeGroup, plural, verifiedRecoveryPayment } from './format.js';
 
 const c = (id, dec, tx, cust = {}) => ({
   decision: { id, guardrailResult: 'ALLOW', ...dec },
@@ -114,4 +115,81 @@ test('executedActionParts: the email is described only by the provider answer, n
   assert.equal(`${executedActionParts('escalate_to_human').prefix}${executedActionParts('escalate_to_human').label}`, 'Ran Escalate to human');
   const close = executedActionParts('log_outcome', {});
   assert.equal(`${close.prefix}${close.label}${close.suffix}`, 'Ran Close case');
+});
+
+test('plural: one payment, zero or many payments', () => {
+  assert.equal(plural(1, 'payment'), 'payment');
+  assert.equal(plural(0, 'payment'), 'payments');
+  assert.equal(plural(2, 'payment'), 'payments');
+  assert.equal(plural(1500, 'case'), 'cases');
+  assert.equal(plural(undefined, 'payment'), 'payments', 'a count still loading reads as plural next to the dash');
+  assert.equal(plural('1', 'payment'), 'payment');
+});
+
+test('countLabel: the count with the right noun for 0, 1 and many', () => {
+  assert.equal(countLabel(0, 'payment'), '0 payments');
+  assert.equal(countLabel(1, 'payment'), '1 payment');
+  assert.equal(countLabel(2, 'payment'), '2 payments');
+  assert.equal(countLabel(1500, 'case'), '1,500 cases');
+  assert.equal(countLabel(1, 'unique payment'), '1 unique payment');
+  assert.equal(countLabel(3, 'unique payment'), '3 unique payments');
+  assert.equal(countLabel(undefined, 'case'), '— cases');
+  assert.equal(countLabel(null, 'case'), '— cases');
+});
+
+// No DOM renderer here: the labels are checked on the component sources, as elsewhere in this suite.
+const source = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
+
+test('failure-reason and action breakdowns: complete words, singular for one', () => {
+  const src = source('../components/dashboard/Breakdown.js');
+  // Visible row: "1 payment · 1 case · ₹1,499" (no truncated "pay").
+  assert.match(src, /<span className="text-paper">\{row\.payments\}<\/span> \{plural\(row\.payments, 'payment'\)\} · \{countLabel\(row\.cases, 'case'\)\} · \{money\}/);
+  assert.doesNotMatch(src, /\} pay ·/);
+  // Screen-reader titles: "Card expired: 1 payment, 1 case, …" and "Recovery link: 1 case, …".
+  assert.match(src, /\$\{countLabel\(row\.payments, 'payment'\)\}, \$\{countLabel\(row\.cases, 'case'\)\}, \$\{money\}/);
+  assert.match(src, /nameOf\(row\)\}: \$\{countLabel\(row\.count, 'case'\)\}/);
+  // Footer "Total 1 payment · 1 case · ₹1,499" and the note "Latest 1 case."
+  assert.match(src, /Total <span className="text-paper">\{summary\.payments\.total\}<\/span> \{plural\(summary\.payments\.total, 'payment'\)\} ·\{' '\}\s*\{countLabel\(summary\.cases\.total, 'case'\)\}/);
+  assert.match(src, /Latest \$\{countLabel\(n, 'case'\)\}\./);
+  // Mixed-currency fallbacks too.
+  assert.match(src, /` \$\{plural\(row\.count, 'case'\)\}`/);
+  assert.match(src, /` \$\{plural\(cases\.length, 'case'\)\} \(mixed currencies, amounts not added\)`/);
+  assert.doesNotMatch(src, /\$\{row\.(payments|cases|count)\} (payments|cases)|\} cases|' cases/);
+});
+
+test('recovery cases: range line and subtitle use singular for one', () => {
+  const table = source('../components/CasesTable.js');
+  // "Showing 1–1 of 1 case on 1 payment"
+  assert.match(table, /\{range\.total\.toLocaleString\('en-IN'\)\}<\/span> \{plural\(range\.total, 'case'\)\}/);
+  assert.match(table, /` on \$\{countLabel\(shown\.uniquePayments, 'payment'\)\}`/);
+  assert.doesNotMatch(table, /<\/span> cases\b|\} payments`/);
+
+  const page = source('../app/dashboard/cases/page.js');
+  // "… cover all 1 case on 1 unique payment; 0 cases await review on 0 payments"
+  assert.match(page, /cover all \$\{countLabel\(summary\.cases\.total, 'case'\)\} on \$\{countLabel\(summary\.cases\.uniquePayments, 'unique payment'\)\};/);
+  assert.match(page, /\$\{countLabel\(summary\.pendingReview\.cases, 'case'\)\} \$\{summary\.pendingReview\.cases === 1 \? 'awaits' : 'await'\} review on \$\{countLabel\(summary\.pendingReview\.payments, 'payment'\)\}/);
+  assert.doesNotMatch(page, /\)\} cases on|\)\} unique payments|\)\} cases await|\)\} payments`/);
+});
+
+test('dashboard overview: no fixed plural after a count', () => {
+  const src = readFileSync(new URL('../components/dashboard/OverviewMetrics.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /<\/span> failed payments|<\/span> open payments|\} cases<\/span>|\} payments recovered|\} payments ·|\} cases ·/);
+  assert.equal((src.match(/failed(\{' '\}\s*| )\{plural\(/g) || []).length, 2, 'both Recovered revenue blocks');
+});
+
+test('verifiedRecoveryPayment: only a recovered payment with a confirmed paidAt', () => {
+  const paid = { paidAt: '2026-12-10T21:13:53Z', amount: 1499, currency: 'INR', providerPaymentId: 'pay_x' };
+  assert.equal(verifiedRecoveryPayment({ status: 'recovered' }, paid), paid);
+  assert.equal(verifiedRecoveryPayment({ status: 'failed' }, paid), null);
+  assert.equal(verifiedRecoveryPayment({ status: 'recovered' }, null), null);
+  assert.equal(verifiedRecoveryPayment({ status: 'recovered' }, { ...paid, paidAt: null }), null);
+});
+
+test('case page: one Payment recovered step, timed by the verified paidAt', () => {
+  const src = readFileSync(new URL('../app/dashboard/cases/[caseId]/page.js', import.meta.url), 'utf8');
+  assert.equal((src.match(/title: 'Payment recovered'/g) || []).length, 1);
+  assert.match(src, /const verifiedPayment = verifiedRecoveryPayment\(transaction, recoveredPayment\);/);
+  assert.match(src, /time: formatDateTime\(verifiedPayment\.paidAt\)/);
+  // The execution step no longer repeats "the customer paid" when the payment has its own step.
+  assert.match(src, /\? verifiedPayment \? '' : ' · the customer paid'/);
 });

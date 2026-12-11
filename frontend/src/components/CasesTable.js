@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { OutcomeBadge, PolicyBadge, ScoreMeter } from './StatusBadge';
-import { actionLabel, countByOutcome, filterCases, formatMoney, outcomeGroup, reasonLabel, relativeTime, shortId, toScore } from '@/lib/format';
+import { actionLabel, countByOutcome, countLabel, filterCases, formatMoney, outcomeGroup, plural, reasonLabel, relativeTime, shortId, toScore } from '@/lib/format';
 import { describeQuery, pageRange, shouldScrollToResults } from '@/lib/case-query';
 
 const VIEWS = [
@@ -375,8 +375,8 @@ export default function CasesTable({
           {/* Every figure here comes from the displayed result, never from the query being loaded. */}
           <span aria-live="polite">
             Showing <span className="text-paper tabular-nums">{range.from.toLocaleString('en-IN')}–{range.to.toLocaleString('en-IN')}</span> of{' '}
-            <span className="text-paper tabular-nums">{range.total.toLocaleString('en-IN')}</span> cases
-            {typeof shown.uniquePayments === 'number' && ` on ${shown.uniquePayments.toLocaleString('en-IN')} payments`}
+            <span className="text-paper tabular-nums">{range.total.toLocaleString('en-IN')}</span> {plural(range.total, 'case')}
+            {typeof shown.uniquePayments === 'number' && ` on ${countLabel(shown.uniquePayments, 'payment')}`}
           </span>
           <span className="flex items-center justify-between gap-2 sm:justify-end">
             <button type="button" onClick={() => goToPage(range.page - 1)} disabled={range.page === 0 || Boolean(previous)} className={pagerButton}>

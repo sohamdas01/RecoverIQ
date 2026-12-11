@@ -185,6 +185,26 @@ export function formatTime(timestamp) {
   return date.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 }
 
+// The noun that goes with a count: 1 payment, 0 payments, 2 payments. Anything other than exactly
+// one (including a count that is still loading) takes the plural.
+export function plural(count, singular, pluralForm = `${singular}s`) {
+  return Number(count) === 1 ? singular : pluralForm;
+}
+
+// A count with its noun, for running text and screen-reader titles: "1 payment", "0 cases",
+// "1,500 payments". A count that is not a number yet shows a dash ("— payments").
+export function countLabel(count, singular, pluralForm = `${singular}s`) {
+  const n = typeof count === 'number' ? count : Number(count);
+  const shown = count !== null && count !== undefined && count !== '' && Number.isFinite(n) ? n.toLocaleString('en-IN') : '—';
+  return `${shown} ${plural(count, singular, pluralForm)}`;
+}
+
+// The verified payment to show as the case's "Payment recovered" step: only for a recovered payment
+// that has a provider-confirmed paidAt (the recovery link's creation time is never a payment time).
+export function verifiedRecoveryPayment(transaction = {}, recoveredPayment = null) {
+  return transaction?.status === 'recovered' && recoveredPayment?.paidAt ? recoveredPayment : null;
+}
+
 export function toScore(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);

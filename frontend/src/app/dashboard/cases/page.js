@@ -16,6 +16,7 @@ import {
   resultsReducer,
   sameResultSet,
 } from '@/lib/case-query';
+import { countLabel } from '@/lib/format';
 
 const PAGE_SIZE = 25;
 const REFRESH_MS = 10000;
@@ -168,8 +169,8 @@ function RecoveryCasesExplorer() {
         title="All cases"
         subtitle={
           summary
-            ? `Search, filters and tab counts cover all ${num(summary.cases.total)} cases on ${num(summary.cases.uniquePayments)} unique payments; ` +
-              `${num(summary.pendingReview.cases)} cases await review on ${num(summary.pendingReview.payments)} payments` +
+            ? `Search, filters and tab counts cover all ${countLabel(summary.cases.total, 'case')} on ${countLabel(summary.cases.uniquePayments, 'unique payment')}; ` +
+              `${countLabel(summary.pendingReview.cases, 'case')} ${summary.pendingReview.cases === 1 ? 'awaits' : 'await'} review on ${countLabel(summary.pendingReview.payments, 'payment')}` +
               (stale ? ` (${num(stale)} older pending ${stale === 1 ? 'case is' : 'cases are'} on payments already settled and no longer need review)` : '') +
               '. Refreshed every 10 seconds.'
             : 'Search, filters and tab counts cover every case. Refreshed every 10 seconds.'

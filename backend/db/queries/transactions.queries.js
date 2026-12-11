@@ -1,4 +1,4 @@
-import { db } from '../index.js';
+import { db, pool } from '../index.js';
 import { transactions, customers, DEFAULT_MERCHANT_ID } from '../../../drizzle/schema.js';
 import { and, eq, desc, sql } from 'drizzle-orm';
 
@@ -88,6 +88,32 @@ export async function getRecentTransactions(limit = 50, { merchantId } = {}) {
   return (merchantId ? query.where(eq(transactions.merchantId, merchantId)) : query)
     .orderBy(desc(transactions.createdAt))
     .limit(limit);
+}
+
+/**
+ * Read-only: the verified payment that recovered this transaction, if any. A razorpay_orders row
+ * reaches status 'paid' (with paid_at) only through a signature-verified Razorpay webhook, so paid_at
+ * is when the payment was confirmed. A 'paid_duplicate' order is an extra payment on a transaction
+ * that was already settled, never the recovery itself. Returns null when no verified payment exists.
+ */
+export async function getVerifiedRecoveryPayment(transactionId) {
+  const { rows } = await pool.query(
+    `SELECT paid_at, amount, currency, razorpay_payment_id
+       FROM razorpay_orders
+      WHERE transaction_id = $1 AND status = 'paid' AND paid_at IS NOT NULL
+      ORDER BY paid_at ASC
+      LIMIT 1`,
+    [transactionId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    paidAt: row.paid_at,
+    amount: Number(row.amount) / 100,
+    currency: row.currency,
+    providerPaymentId: row.razorpay_payment_id,
+    provider: 'razorpay',
+  };
 }
 
 export async function getCustomerStats(customerId) {

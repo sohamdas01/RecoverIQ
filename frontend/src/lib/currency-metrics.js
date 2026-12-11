@@ -2,10 +2,9 @@
 // amount is computed here. The backend sums each payment's amount once (never per case), per the
 // payment's own currency, over the summary's dataset (payments with at least one case, merchant
 // scoped). Different currencies are never added together or converted.
-import { formatAmount, formatAmountBesideCode } from './format.js';
+import { countLabel, formatAmount, formatAmountBesideCode } from './format.js';
 
-const count = (n) => (Number(n) || 0).toLocaleString('en-IN');
-const payments = (n) => `${count(n)} ${Number(n) === 1 ? 'payment' : 'payments'}`;
+const payments = (n) => countLabel(Number(n) || 0, 'payment');
 
 /**
  * One row per currency, in the summary's order (most payments first, then by code):

@@ -1,5 +1,6 @@
 import React from 'react';
 import { revenueByCurrency } from '@/lib/currency-metrics';
+import { plural } from '@/lib/format';
 
 // Fixed order and fixed colour per outcome group; every segment is also named
 // in the legend with its count, so colour never carries meaning on its own.
@@ -73,7 +74,7 @@ export default function OverviewMetrics({ summary = null, loading = false, error
     {
       label: 'Recovery rate',
       value: ready ? `${summary.recoveryRate.payments}%` : '—',
-      note: ready ? `${num(summary.payments.recovered)} of ${num(summary.payments.total)} payments recovered` : '',
+      note: ready ? `${num(summary.payments.recovered)} of ${num(summary.payments.total)} ${plural(summary.payments.total, 'payment')} recovered` : '',
     },
     multiCurrency
       ? {
@@ -86,19 +87,19 @@ export default function OverviewMetrics({ summary = null, loading = false, error
       : {
           label: 'Still at risk',
           value: primary ? primary.atRisk : '—',
-          note: primary ? `${num(primary.atRiskPayments)} open payments` : '',
+          note: primary ? `${num(primary.atRiskPayments)} open ${plural(primary.atRiskPayments, 'payment')}` : '',
         },
     {
       label: 'Blocked cases',
       value: num(blocked?.cases),
       note: blocked
-        ? `${num(blocked.payments)} payments · ${num(blocked.onRecoveredPayments + blocked.onClosedPayments)} later settled`
+        ? `${num(blocked.payments)} ${plural(blocked.payments, 'payment')} · ${num(blocked.onRecoveredPayments + blocked.onClosedPayments)} later settled`
         : '',
     },
     {
       label: 'Human review rate',
       value: review ? `${review.cases.rate}%` : '—',
-      note: review ? `${num(review.cases.routed)} of ${num(review.cases.total)} cases · ${review.payments.rate}% of payments` : '',
+      note: review ? `${num(review.cases.routed)} of ${num(review.cases.total)} ${plural(review.cases.total, 'case')} · ${review.payments.rate}% of payments` : '',
     },
   ];
 
@@ -117,8 +118,8 @@ export default function OverviewMetrics({ summary = null, loading = false, error
             <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-muted">Recovered revenue · by currency</p>
             <CurrencyAmounts rows={money} kind="recovered" />
             <p className="mt-4 text-sm text-muted">
-              <span className="text-paper">{num(summary.payments.recovered)}</span> failed payments turned back into captured revenue,
-              each counted once; each currency is shown on its own and never added or converted.
+              <span className="text-paper">{num(summary.payments.recovered)}</span> failed {plural(summary.payments.recovered, 'payment')} turned back
+              into captured revenue, each counted once; each currency is shown on its own and never added or converted.
             </p>
             <span aria-hidden="true" className="absolute bottom-0 left-6 h-px w-16 bg-signal sm:left-8" />
           </div>
@@ -126,7 +127,7 @@ export default function OverviewMetrics({ summary = null, loading = false, error
             <p className="font-mono text-[11px] uppercase tracking-[0.16em] text-muted">Still at risk · by currency</p>
             <CurrencyAmounts rows={money} kind="atRisk" />
             <p className="mt-4 text-sm text-muted">
-              <span className="text-paper">{num(summary.payments.open)}</span> open payments, not yet recovered or closed; amounts
+              <span className="text-paper">{num(summary.payments.open)}</span> open {plural(summary.payments.open, 'payment')}, not yet recovered or closed; amounts
               are not added across currencies.
             </p>
           </div>
@@ -141,8 +142,8 @@ export default function OverviewMetrics({ summary = null, loading = false, error
               {ready && primary ? primary.recovered : <span className="text-muted">—</span>}
             </p>
             <p className="mt-4 text-sm text-muted">
-              <span className="text-paper">{num(ready ? summary.payments.recovered : undefined)}</span> failed payments turned back into
-              captured revenue, each counted once.
+              <span className="text-paper">{num(ready ? summary.payments.recovered : undefined)}</span> failed{' '}
+              {plural(ready ? summary.payments.recovered : undefined, 'payment')} turned back into captured revenue, each counted once.
             </p>
             <span aria-hidden="true" className="absolute bottom-0 left-6 h-px w-16 bg-signal sm:left-8" />
           </div>
@@ -164,7 +165,7 @@ export default function OverviewMetrics({ summary = null, loading = false, error
       <div className="border-t border-line px-6 py-5 sm:px-8">
         <div className="flex items-baseline justify-between gap-4">
           <h2 className="text-sm font-medium text-paper">Where every case stands</h2>
-          <span className="font-mono text-[11px] text-muted">{num(summary?.cases?.total)} cases</span>
+          <span className="font-mono text-[11px] text-muted">{num(summary?.cases?.total)} {plural(summary?.cases?.total, 'case')}</span>
         </div>
 
         <div

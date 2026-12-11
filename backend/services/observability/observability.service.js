@@ -12,6 +12,7 @@ import { getActionsByDecisionId } from '../../db/queries/actions.queries.js';
 import { getOverridesByDecisionId } from '../../db/queries/overrides.queries.js';
 import { createMessage, getMessagesByTransactionId, getRecentMessages } from '../../db/queries/messages.queries.js';
 import { getScheduledRetryForDecision } from '../../db/queries/scheduled-retries.queries.js';
+import { getVerifiedRecoveryPayment } from '../../db/queries/transactions.queries.js';
 import { logger } from '../logger/index.js';
 import { resolveScope } from '../auth/tenant-scope.js';
 
@@ -430,6 +431,10 @@ export class ObservabilityService {
       const overrides = await getOverridesByDecisionId(caseId).catch(() => []);
       const messages = await getMessagesByTransactionId(transaction.id).catch(() => []);
       const scheduledJob = await getScheduledRetryForDecision(caseId).catch(() => null);
+      // Read-only: when the verified payment behind a recovered transaction was confirmed.
+      const recoveredPayment = transaction.status === 'recovered'
+        ? await getVerifiedRecoveryPayment(transaction.id).catch(() => null)
+        : null;
 
       const lineage = analystData.lineage || {
         caseId: decision.id,
@@ -460,6 +465,10 @@ export class ObservabilityService {
         metadata: ObservabilityService.sanitizeForAudit(transaction.metadata || {}),
         createdAt: transaction.createdAt,
       },
+      // The verified payment that recovered this transaction ({ paidAt, amount, currency,
+      // providerPaymentId, provider }), or null when there is none (open payment, or recovered by
+      // a path without a verified provider payment).
+      recoveredPayment,
       status: decision.status,
       finalAction: decision.finalAction || decision.recommendedAction,
       ml: {

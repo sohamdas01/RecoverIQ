@@ -29,6 +29,7 @@ import {
   scoreTone,
   shortId,
   toScore,
+  verifiedRecoveryPayment,
 } from '@/lib/format';
 
 const TONE_TEXT = { signal: 'text-signal', hold: 'text-hold', stop: 'text-stop', muted: 'text-muted' };
@@ -335,6 +336,7 @@ export default function CaseDetailPage({ params }) {
     status,
     finalAction,
     createdAt,
+    recoveredPayment,
   } = caseData;
 
   const decision = { status, finalAction, recommendedAction: agent1.recommendation };
@@ -342,6 +344,9 @@ export default function CaseDetailPage({ params }) {
   // A review left open on a payment that another case already settled.
   const isSuperseded = status === 'superseded' || (status === 'pending_review' && !isPendingReview);
   const paymentRecovered = transaction.status === 'recovered';
+  // Its own timeline step, timed by when the verified payment was confirmed (never by when the
+  // recovery link was created). Only for a payment with a verified provider record.
+  const verifiedPayment = verifiedRecoveryPayment(transaction, recoveredPayment);
   const score = toScore(ml.score ?? ml.probability);
   const scorePct = score === null ? null : Math.round(score * 100);
   const confidence = toScore(agent1.confidence);
@@ -557,7 +562,7 @@ export default function CaseDetailPage({ params }) {
             {executedText.prefix}<span className="text-paper">{executedText.label}</span>
             {executedText.suffix}
             {paymentRecovered
-              ? ' · the customer paid'
+              ? verifiedPayment ? '' : ' · the customer paid'
               : execution.result?.outcome
                 ? ` · ${humanize(execution.result.outcome).toLowerCase()}`
                 : ''}
@@ -600,6 +605,29 @@ export default function CaseDetailPage({ params }) {
         </p>
       ),
     },
+    ...(verifiedPayment
+      ? [
+          {
+            key: 'payment',
+            title: 'Payment recovered',
+            meta: 'Confirmed by a signature-verified Razorpay webhook',
+            time: formatDateTime(verifiedPayment.paidAt),
+            tone: 'signal',
+            body: (
+              <p className="text-sm leading-relaxed text-paper/85">
+                The customer paid{' '}
+                <span className="text-paper">{formatMoney(verifiedPayment.amount, verifiedPayment.currency, { decimals: 2 })}</span>
+                {verifiedPayment.providerPaymentId && (
+                  <>
+                    {' '}· payment <span className="font-mono text-xs text-paper">{verifiedPayment.providerPaymentId}</span>
+                  </>
+                )}
+                .
+              </p>
+            ),
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -749,7 +777,7 @@ export default function CaseDetailPage({ params }) {
         </aside>
       </div>
 
-      <AskRecoverIQPanel activeCaseId={caseId} cases={[{ id: caseId, decision: { id: caseId }, transaction }]} />
+      <AskRecoverIQPanel activeCaseId={caseId} cases={[{ id: caseId, decision: { id: caseId, status, finalAction }, transaction }]} />
 
       {showRejectModal && (
         <Modal

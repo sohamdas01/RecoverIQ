@@ -1,5 +1,5 @@
 import React from 'react';
-import { actionLabel, formatMoney, reasonLabel } from '@/lib/format';
+import { actionLabel, countLabel, formatMoney, plural, reasonLabel } from '@/lib/format';
 
 // Missing or blank failure reasons arrive from the backend as 'unknown' (dashboard summary).
 const failureReasonLabel = (code) => (!code || code === 'unknown' ? 'Unknown (not recorded)' : reasonLabel(code));
@@ -72,12 +72,12 @@ export function FailureReasonBreakdown({ summary = null, loading = false, limit 
             return (
               <li
                 key={row.reason}
-                title={`${row.reason === '__other' ? row.members.join(', ') : nameOf(row)}: ${row.payments} payments, ${row.cases} cases, ${money}, ${row.recoveredPayments} recovered`}
+                title={`${row.reason === '__other' ? row.members.join(', ') : nameOf(row)}: ${countLabel(row.payments, 'payment')}, ${countLabel(row.cases, 'case')}, ${money}, ${row.recoveredPayments} recovered`}
               >
                 <div className="flex items-baseline justify-between gap-3 text-sm">
                   <span className={`truncate ${row.reason === '__other' ? 'text-muted' : 'text-paper'}`}>{nameOf(row)}</span>
                   <span className="shrink-0 font-mono text-xs tabular-nums text-muted">
-                    <span className="text-paper">{row.payments}</span> pay · {row.cases} cases · {money}
+                    <span className="text-paper">{row.payments}</span> {plural(row.payments, 'payment')} · {countLabel(row.cases, 'case')} · {money}
                   </span>
                 </div>
                 <div className="mt-2 flex items-center gap-3">
@@ -103,7 +103,8 @@ export function FailureReasonBreakdown({ summary = null, loading = false, limit 
         <span className="flex items-center gap-2"><span aria-hidden="true" className="size-2 rounded-sm bg-signal" />Recovered</span>
         {summary && reasons.length > 0 && (
           <span className="ml-auto font-mono tabular-nums">
-            Total <span className="text-paper">{summary.payments.total}</span> payments · {summary.cases.total} cases ·{' '}
+            Total <span className="text-paper">{summary.payments.total}</span> {plural(summary.payments.total, 'payment')} ·{' '}
+            {countLabel(summary.cases.total, 'case')} ·{' '}
             {moneyList(totals, 'amount')}
           </span>
         )}
@@ -148,7 +149,7 @@ function foldTail(rows, limit, label) {
 const VIEWS = {
   action: {
     title: 'What the agents chose',
-    note: (n) => `Recovery action taken per case, with how many came back. Latest ${n} cases.`,
+    note: (n) => `Recovery action taken per case, with how many came back. Latest ${countLabel(n, 'case')}.`,
     keyOf: (item) => item.decision?.finalAction || item.decision?.recommendedAction,
     label: actionLabel,
   },
@@ -182,13 +183,13 @@ export default function Breakdown({ cases = [], view = 'action', limit = 6 }) {
             return (
               <li
                 key={row.key}
-                title={`${row.key === '__other' ? row.members.join(', ') : nameOf(row)}: ${row.count} cases${currency ? `, ${formatMoney(row.amount, currency)}` : ''}, ${row.recovered} recovered`}
+                title={`${row.key === '__other' ? row.members.join(', ') : nameOf(row)}: ${countLabel(row.count, 'case')}${currency ? `, ${formatMoney(row.amount, currency)}` : ''}, ${row.recovered} recovered`}
               >
                 <div className="flex items-baseline justify-between gap-3 text-sm">
                   <span className={`truncate ${row.key === '__other' ? 'text-muted' : 'text-paper'}`}>{nameOf(row)}</span>
                   <span className="shrink-0 font-mono text-xs tabular-nums text-muted">
                     <span className="text-paper">{row.count}</span>
-                    {currency ? ` · ${formatMoney(row.amount, currency)}` : ' cases'}
+                    {currency ? ` · ${formatMoney(row.amount, currency)}` : ` ${plural(row.count, 'case')}`}
                   </span>
                 </div>
                 <div className="mt-2 flex items-center gap-3">
@@ -215,7 +216,7 @@ export default function Breakdown({ cases = [], view = 'action', limit = 6 }) {
         {cases.length > 0 && (
           <span className="ml-auto font-mono tabular-nums">
             Total <span className="text-paper">{cases.length}</span>
-            {currency ? ` · ${formatMoney(totalAmount, currency)}` : ' cases (mixed currencies, amounts not added)'}
+            {currency ? ` · ${formatMoney(totalAmount, currency)}` : ` ${plural(cases.length, 'case')} (mixed currencies, amounts not added)`}
           </span>
         )}
       </div>

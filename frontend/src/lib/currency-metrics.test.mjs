@@ -156,7 +156,7 @@ test('INR-only layout is unchanged', () => {
   const single = block('{!multiCurrency && (', '        )}\n');
   assert.match(single, />Recovered revenue<\/p>/);
   assert.match(single, /<p className="mt-5 font-display text-5xl leading-none tracking-tight text-paper sm:text-6xl">\s*\{ready && primary \? primary\.recovered/);
-  assert.match(overviewSrc, /label: 'Still at risk',\s*value: primary \? primary\.atRisk : '—',\s*note: primary \? `\$\{num\(primary\.atRiskPayments\)\} open payments` : '',/);
+  assert.match(overviewSrc, /label: 'Still at risk',\s*value: primary \? primary\.atRisk : '—',\s*note: primary \? `\$\{num\(primary\.atRiskPayments\)\} open \$\{plural\(primary\.atRiskPayments, 'payment'\)\}` : '',/);
   // Money only from the per-currency rows; no local money arithmetic.
   assert.match(overviewSrc, /const money = revenueByCurrency\(summary\);/);
   assert.doesNotMatch(overviewSrc, /revenue\.(recovered|atRisk|currency)\b/);

@@ -4,23 +4,7 @@ import React, { useCallback, useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import { askRecoverIQ, clearAskHistory, fetchAskHistory } from '@/lib/api';
 import { formatMoney, humanize, isAwaitingReview, reasonLabel, shortId } from '@/lib/format';
-
-const CASE_QUESTIONS = [
-  'Why was this case blocked?',
-  'Why did this case require approval?',
-  'What did Agent 1 recommend?',
-  'Which playbook was retrieved?',
-  'What action did Agent 2 propose?',
-  "Why wasn't the payment retried?",
-];
-
-const GLOBAL_QUESTIONS = [
-  'How much revenue was recovered?',
-  'How many payments failed this week?',
-  'How many cases need review?',
-  'Why was the latest case blocked?',
-  'Why does the latest held case need approval?',
-];
+import { suggestedQuestions } from '@/lib/ask-suggestions';
 
 const STAGE_NAMES = {
   '1_payment_failure': 'Failed payment',
@@ -144,7 +128,9 @@ export default function AskRecoverIQPanel({ cases = [], activeCaseId = null }) {
     }
   };
 
-  const suggestions = selectedCaseId ? CASE_QUESTIONS : GLOBAL_QUESTIONS;
+  // Suggestions follow the selected case's real outcome (a recovered case gets recovery questions).
+  const selectedCase = selectedCaseId ? cases.find((c) => (c.decision?.id || c.id) === selectedCaseId) || null : null;
+  const suggestions = suggestedQuestions(selectedCase, Boolean(selectedCaseId));
   const awaiting = cases.filter((c) => isAwaitingReview(c.decision, c.transaction));
   const others = cases.filter((c) => !isAwaitingReview(c.decision, c.transaction));
 
