@@ -31,6 +31,7 @@ services:
   caddy:
     image: caddy:2.8.4-alpine
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       frontend:
         condition: service_healthy
@@ -58,6 +59,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
@@ -76,6 +78,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
       # redis-cli reads the password from here, so it never appears in the healthcheck command line.
@@ -130,6 +133,7 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.12.0
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       QDRANT__TELEMETRY_DISABLED: "true"
     volumes:
