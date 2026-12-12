@@ -1,10 +1,13 @@
 import Redis from 'ioredis';
 import * as dotenv from 'dotenv';
+import { describeRedisTarget, redactRedisSecrets } from './redis-log-safe.js';
 
 dotenv.config();
 
 
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
+// REDIS_URL may contain a password: logs only ever show this credential-free host:port form.
+const redisTarget = describeRedisTarget(redisUrl);
 
 const memoryLocks = new Map();
 const memoryRateLimits = new Map();
@@ -25,12 +28,12 @@ export const redis = new Redis(redisUrl, {
 
 redis.on('connect', () => {
   isConnected = true;
-  console.log('[Redis] Connected successfully to', redisUrl);
+  console.log('[Redis] Connected successfully to', redisTarget);
 });
 
 redis.on('error', (err) => {
   isConnected = false;
-  console.warn('[Redis] Connection warning:', err.message);
+  console.warn('[Redis] Connection warning:', redactRedisSecrets(err && err.message, redisUrl));
 });
 
 redis.connect().catch(() => {});

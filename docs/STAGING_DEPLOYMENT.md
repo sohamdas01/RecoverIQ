@@ -32,6 +32,10 @@ egress network (outbound only): backend (Firebase, Razorpay test API, Brevo), ge
 - Start-up order is enforced by health checks: the backend starts only after PostgreSQL, Redis,
   Redpanda (`rpk cluster health` reports healthy), Qdrant (`GET /readyz` returns 200), the ML service
   and the GenAI service are healthy; Caddy starts after the backend and frontend are healthy.
+- Redpanda starts in production mode (`rpk redpanda mode production` runs before `rpk redpanda start`),
+  so `developer_mode` is false: fsync is not bypassed and write caching is off. Verify after start with
+  `docker compose --env-file .env.staging -f docker-compose.staging.yml exec redpanda curl -s localhost:9644/v1/node_config`
+  (`"developer_mode":false`).
 - Kafka must stay self-hosted (Redpanda in this stack): the backend's Kafka client has no SASL/TLS
   support, so managed Kafka services cannot be used without a code change.
 

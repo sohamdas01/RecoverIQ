@@ -33,7 +33,10 @@ describe('Phase 6 — Step 6: Production Docker & Deployment Readiness Test Suit
       assert.ok(!backendDf.includes('nodemon'), 'Production Dockerfile must not run nodemon watcher');
 
       const frontendDf = fs.readFileSync(path.join(rootDir, 'frontend/Dockerfile'), 'utf-8');
-      assert.ok(frontendDf.includes('FROM node:22-alpine'));
+      // Node 24 (>= 24.12): the locked firebase packages require it; both build and runtime stages use it.
+      assert.ok(frontendDf.includes('FROM node:24-alpine AS builder'), 'frontend builder stage must use node:24-alpine');
+      assert.ok(frontendDf.includes('FROM node:24-alpine AS runner'), 'frontend runtime stage must use node:24-alpine');
+      assert.ok(!frontendDf.includes('node:22'), 'frontend Dockerfile must not fall back to Node 22');
       assert.ok(frontendDf.includes('EXPOSE 3000'));
       assert.ok(frontendDf.includes('npm run build'));
       assert.ok(!frontendDf.includes('next dev'), 'Production Dockerfile must not run next dev');

@@ -95,16 +95,25 @@ services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:v24.1.8
     restart: unless-stopped
+    stop_grace_period: 30s
+    # The image's /etc/redpanda/redpanda.yaml ships `developer_mode: true`, which bypasses fsync
+    # (--unsafe-bypass-fsync) and enables write caching: data can be lost on an unclean shutdown.
+    # `rpk redpanda mode production` (documented rpk command, pinned v24.1.8) sets developer_mode=false
+    # before every start; the image entrypoint only runs `rpk "$@"`, so bash chains the two commands.
+    # Tuners are NOT run (no --tune). --overprovisioned stays: it only stops CPU pinning/busy-polling,
+    # which suits a small shared VM, and does not affect durability.
     # Single internal listener; clients on the private network use redpanda:9092.
+    entrypoint: ["/bin/bash", "-c"]
     command:
-      - redpanda
-      - start
-      - --smp=1
-      - --memory=1G
-      - --overprovisioned
-      - --kafka-addr=internal://0.0.0.0:9092
-      - --advertise-kafka-addr=internal://redpanda:9092
-      - --default-log-level=warn
+      - >-
+        rpk redpanda mode production &&
+        exec rpk redpanda start
+        --smp=1
+        --memory=1G
+        --overprovisioned
+        --kafka-addr=internal://0.0.0.0:9092
+        --advertise-kafka-addr=internal://redpanda:9092
+        --default-log-level=warn
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -149,6 +158,7 @@ services:
       context: ./ml-service
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       PORT: 8000
       ENVIRONMENT: production
@@ -169,6 +179,7 @@ services:
       context: ./genai-service
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       qdrant:
         condition: service_healthy
@@ -200,6 +211,8 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     restart: unless-stopped
+    # Time for SIGTERM handling (Kafka consumers, outbox relay, HTTP) before Docker sends SIGKILL.
+    stop_grace_period: 30s
     deploy:
       replicas: 1
     depends_on:
@@ -292,6 +305,7 @@ services:
         NEXT_PUBLIC_FIREBASE_PROJECT_ID: ${NEXT_PUBLIC_FIREBASE_PROJECT_ID:-}
         NEXT_PUBLIC_FIREBASE_APP_ID: ${NEXT_PUBLIC_FIREBASE_APP_ID:-}
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       NODE_ENV: production
       PORT: 3000
