@@ -14,6 +14,7 @@ import { createMessage, getMessagesByTransactionId, getRecentMessages } from '..
 import { getScheduledRetryForDecision } from '../../db/queries/scheduled-retries.queries.js';
 import { getVerifiedRecoveryPayment } from '../../db/queries/transactions.queries.js';
 import { logger } from '../logger/index.js';
+import { redactRecoveryLinks } from '../logger/redact-recovery-links.js';
 import { resolveScope } from '../auth/tenant-scope.js';
 
 export const AUDIT_EVENT_TYPES = {
@@ -79,6 +80,9 @@ export class ObservabilityService {
     const timestamp = new Date().toISOString();
     const sanitizedDetails = ObservabilityService.sanitizeForAudit(details);
 
+    // stdout only: a tool output (send_recovery_message) carries the customer's recovery link, a
+    // bearer credential, so linkToken / recoveryUrl and any /recover/<token> or JWT are removed from
+    // the log copy. The database record below keeps the audit details unchanged.
     const logRecord = {
       timestamp,
       level,
@@ -86,7 +90,7 @@ export class ObservabilityService {
       caseId,
       transactionId,
       eventId,
-      details: sanitizedDetails,
+      details: redactRecoveryLinks(sanitizedDetails),
     };
 
     // Structured JSON log output

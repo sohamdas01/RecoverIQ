@@ -8,6 +8,7 @@
 
 import { getCorrelationContext } from './correlation-context.js';
 import { getCurrentTraceContext } from '../observability/tracing.service.js';
+import { redactRecoveryLinks, redactRecoveryLinkText } from './redact-recovery-links.js';
 
 const SENSITIVE_KEY_PATTERN = /^(password|secret|token|apiKey|key|authorization|cvv|pan|card_number|auth_token|jwt|raw_token)$/i;
 
@@ -61,10 +62,11 @@ export class LoggerService {
     const timestamp = new Date().toISOString();
     const context = getCorrelationContext();
     const isStringMessage = typeof eventOrMessage === 'string';
-    const event = isStringMessage ? eventOrMessage : metadata.event || 'log_event';
-    const message = isStringMessage ? eventOrMessage : metadata.message;
+    const event = redactRecoveryLinkText(isStringMessage ? eventOrMessage : metadata.event || 'log_event');
+    const message = redactRecoveryLinkText(isStringMessage ? eventOrMessage : metadata.message);
 
-    const sanitizedMeta = LoggerService.sanitize(metadata);
+    // Secret keys masked, and customer recovery links / JWTs removed wherever they appear.
+    const sanitizedMeta = redactRecoveryLinks(LoggerService.sanitize(metadata));
 
     const traceContext = getCurrentTraceContext ? getCurrentTraceContext() : { traceId: null, spanId: null };
 
