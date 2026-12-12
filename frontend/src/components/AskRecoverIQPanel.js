@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import { askRecoverIQ, clearAskHistory, fetchAskHistory } from '@/lib/api';
 import { formatMoney, humanize, isAwaitingReview, reasonLabel, shortId } from '@/lib/format';
-import { suggestedQuestions } from '@/lib/ask-suggestions';
+import { suggestedQuestions, summaryCounts } from '@/lib/ask-suggestions';
 
 const STAGE_NAMES = {
   '1_payment_failure': 'Failed payment',
@@ -81,7 +81,9 @@ function caseOption(c) {
   );
 }
 
-export default function AskRecoverIQPanel({ cases = [], activeCaseId = null }) {
+// `summary` (GET /api/dashboard/summary, optional) lets the no-case suggestions skip blocked / held
+// questions when there are no such cases.
+export default function AskRecoverIQPanel({ cases = [], activeCaseId = null, summary = null }) {
   const [selectedCaseId, setSelectedCaseId] = useState(activeCaseId || '');
   const [inputQuestion, setInputQuestion] = useState('');
   const [loading, setLoading] = useState(false);
@@ -130,7 +132,7 @@ export default function AskRecoverIQPanel({ cases = [], activeCaseId = null }) {
 
   // Suggestions follow the selected case's real outcome (a recovered case gets recovery questions).
   const selectedCase = selectedCaseId ? cases.find((c) => (c.decision?.id || c.id) === selectedCaseId) || null : null;
-  const suggestions = suggestedQuestions(selectedCase, Boolean(selectedCaseId));
+  const suggestions = suggestedQuestions(selectedCase, Boolean(selectedCaseId), summaryCounts(summary));
   const awaiting = cases.filter((c) => isAwaitingReview(c.decision, c.transaction));
   const others = cases.filter((c) => !isAwaitingReview(c.decision, c.transaction));
 

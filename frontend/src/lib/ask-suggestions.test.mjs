@@ -3,14 +3,70 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { GLOBAL_QUESTIONS, suggestedQuestions } from './ask-suggestions.js';
+import { globalQuestions, suggestedQuestions, summaryCounts } from './ask-suggestions.js';
 import { routeQuestion } from '../../../backend/services/ask/query-router.js';
 
 const kase = (status, txStatus, extra = {}) => ({ decision: { id: 'c1', status, ...extra }, transaction: { id: 't1', status: txStatus } });
 const BLOCK_OR_APPROVAL = /block|approval|approve|require/i;
 
-test('no case selected: the merchant-wide questions', () => {
-  assert.deepEqual(suggestedQuestions(null, false), GLOBAL_QUESTIONS);
+const BLOCKED_Q = 'Why was the latest case blocked?';
+const HELD_Q = 'Why does the latest held case need approval?';
+const REVIEW_COUNT_Q = 'How many cases need review?';
+const summaryWith = (blocked, pending) => ({ blocked: { cases: blocked }, pendingReview: { cases: pending } });
+
+test('no case, zero blocked and zero held: only general questions', () => {
+  const qs = suggestedQuestions(null, false, summaryCounts(summaryWith(0, 0)));
+  assert.deepEqual(qs, [
+    'How much revenue was recovered?',
+    'How many payments failed this week?',
+    'What is the recovery rate?',
+    'What are the most common failure reasons?',
+    'How many payments are awaiting recovery?',
+  ]);
+  assert.deepEqual(qs.filter((q) => BLOCK_OR_APPROVAL.test(q) || /review|held/i.test(q)), []);
+});
+
+test('no case: blocked and held questions appear only for their own non-zero count', () => {
+  const blockedOnly = globalQuestions(summaryCounts(summaryWith(2, 0)));
+  assert.ok(blockedOnly.includes(BLOCKED_Q));
+  assert.ok(!blockedOnly.includes(HELD_Q) && !blockedOnly.includes(REVIEW_COUNT_Q));
+
+  const heldOnly = globalQuestions(summaryCounts(summaryWith(0, 1)));
+  assert.ok(heldOnly.includes(HELD_Q) && heldOnly.includes(REVIEW_COUNT_Q));
+  assert.ok(!heldOnly.includes(BLOCKED_Q));
+
+  const both = globalQuestions(summaryCounts(summaryWith(3, 4)));
+  assert.deepEqual(both, [
+    'How much revenue was recovered?',
+    'How many payments failed this week?',
+    REVIEW_COUNT_Q,
+    HELD_Q,
+    BLOCKED_Q,
+    'What is the recovery rate?',
+  ]);
+  for (const qs of [blockedOnly, heldOnly, both]) assert.ok(qs.length <= 6 && new Set(qs).size === qs.length);
+});
+
+test('no case, counts not loaded (or missing): no blocked or held questions', () => {
+  for (const counts of [undefined, {}, summaryCounts(null), summaryCounts({}), { blockedCases: null, pendingReviewCases: undefined }]) {
+    const qs = suggestedQuestions(null, false, counts);
+    assert.ok(!qs.includes(BLOCKED_Q) && !qs.includes(HELD_Q) && !qs.includes(REVIEW_COUNT_Q));
+    assert.equal(qs[0], 'How much revenue was recovered?');
+  }
+});
+
+test('a selected case ignores the merchant-wide counts', () => {
+  const counts = summaryCounts(summaryWith(5, 5));
+  assert.deepEqual(suggestedQuestions(kase('executed', 'recovered'), true, counts), suggestedQuestions(kase('executed', 'recovered'), true));
+  assert.ok(!suggestedQuestions(kase('executed', 'recovered'), true, counts).includes(BLOCKED_Q));
+});
+
+test('every merchant-wide suggestion is routed the way it reads', () => {
+  for (const question of globalQuestions(summaryCounts(summaryWith(1, 1))).concat(globalQuestions({ blockedCases: 0, pendingReviewCases: 0 }))) {
+    const r = routeQuestion({ question });
+    const expected = question === BLOCKED_Q || question === HELD_Q ? 'explanatory' : 'analytics';
+    assert.equal(r.route, expected, question);
+  }
 });
 
 test('recovered case: recovery questions only, never blocked or approval', () => {
@@ -59,6 +115,9 @@ test('the case page gives the panel the case status, and the panel uses suggeste
   const casePage = readFileSync(new URL('../app/dashboard/cases/[caseId]/page.js', import.meta.url), 'utf8');
   assert.match(casePage, /<AskRecoverIQPanel activeCaseId=\{caseId\} cases=\{\[\{ id: caseId, decision: \{ id: caseId, status, finalAction \}, transaction \}\]\} \/>/);
   const panel = readFileSync(new URL('../components/AskRecoverIQPanel.js', import.meta.url), 'utf8');
-  assert.match(panel, /const suggestions = suggestedQuestions\(selectedCase, Boolean\(selectedCaseId\)\);/);
-  assert.doesNotMatch(panel, /CASE_QUESTIONS/);
+  assert.match(panel, /const suggestions = suggestedQuestions\(selectedCase, Boolean\(selectedCaseId\), summaryCounts\(summary\)\);/);
+  assert.doesNotMatch(panel, /CASE_QUESTIONS|GLOBAL_QUESTIONS/);
+  // The dashboard hands the panel its summary, so the no-case suggestions know the real counts.
+  const dashboard = readFileSync(new URL('../app/dashboard/page.js', import.meta.url), 'utf8');
+  assert.match(dashboard, /<AskRecoverIQPanel cases=\{cases\} summary=\{summary\} \/>/);
 });

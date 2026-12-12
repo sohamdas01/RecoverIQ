@@ -119,7 +119,7 @@ export default function MerchantDashboardOverview() {
         subtitle={summary ? `The newest cases out of ${summary.cases.total.toLocaleString('en-IN')}, and what happened to each.` : 'The newest failed payments and what happened to each.'}
       />
 
-      <AskRecoverIQPanel cases={cases} />
+      <AskRecoverIQPanel cases={cases} summary={summary} />
     </div>
   );
 }
