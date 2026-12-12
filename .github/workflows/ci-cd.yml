@@ -123,6 +123,15 @@ jobs:
         run: pytest tests/
 
       # Frontend Production Build Check
+      # Node 24 (>= 24.12), same as frontend/Dockerfile: the locked firebase packages declare
+      # engines.node ">=24.12.0". The backend steps above stay on Node 22 (backend/Dockerfile).
+      - name: Setup Node.js (v24) for Frontend
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: './frontend/package-lock.json'
+
       - name: Install Frontend Dependencies
         working-directory: ./frontend
         # Install from frontend/package-lock.json: the root workspace lockfile only records Windows native binaries

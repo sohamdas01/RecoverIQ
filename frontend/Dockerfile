@@ -1,5 +1,6 @@
 # Multi-stage production build for Next.js frontend
-FROM node:22-alpine AS builder
+# Node 24 (>= 24.12): the locked firebase packages declare engines.node ">=24.12.0".
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -26,7 +27,7 @@ ENV NODE_ENV=production
 RUN npm run build
 
 # Production runner stage
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 
 WORKDIR /app
 

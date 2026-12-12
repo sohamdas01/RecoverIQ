@@ -1,0 +1,39 @@
+# RecoverIQ staging reverse proxy (used by docker-compose.staging.yml).
+#
+# Domains come from the caddy container's environment (STAGING_DOMAIN, API_STAGING_DOMAIN,
+# ACME_EMAIL in .env.staging). Caddy obtains and renews Let's Encrypt certificates automatically
+# and redirects HTTP to HTTPS; both DNS records must point at this VM before the first start.
+#
+# The API site forwards every path unchanged, so all backend routes keep working, including:
+#   /api/*                                   dashboard, auth, recovery page API, simulator
+#   /api/webhooks/razorpay-checkout          Razorpay (test mode) checkout webhook
+#   /api/webhooks/razorpay/<merchantId>      per-merchant payment-event webhook
+#   /health/live, /health/ready              probes (no secrets in the response)
+#   /metrics                                 requires a platform_admin bearer token (enforced by the backend)
+# Request bodies are passed through byte-for-byte (webhook signatures are computed on the raw body).
+{
+	email {$ACME_EMAIL}
+}
+
+(common_headers) {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Merchant dashboard + customer recovery page
+{$STAGING_DOMAIN} {
+	import common_headers
+	encode zstd gzip
+	reverse_proxy frontend:3000
+}
+
+# Backend API + webhooks
+{$API_STAGING_DOMAIN} {
+	import common_headers
+	encode zstd gzip
+	# Caddy sets X-Forwarded-For / X-Forwarded-Proto; the backend trusts exactly one hop (TRUST_PROXY=1).
+	reverse_proxy backend:4000
+}

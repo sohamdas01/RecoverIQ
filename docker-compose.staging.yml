@@ -1,0 +1,323 @@
+# =============================================================================
+# RecoverIQ - STAGING stack (single VM, one backend replica)
+#
+# Run ONLY with an explicit staging env file, never the developer .env:
+#
+#   docker compose --env-file .env.staging -f docker-compose.staging.yml config --quiet
+#   docker compose --env-file .env.staging -f docker-compose.staging.yml up -d --build
+#
+# Template for .env.staging: staging.env.example (copy it, fill in staging-only values; the real
+# .env.staging is git-ignored). Full procedure: docs/STAGING_DEPLOYMENT.md.
+#
+# Exposure: only Caddy publishes ports (80/443). Every other service has NO `ports:` and is reachable
+# only on the Docker networks below:
+#   - data     (internal: no internet)  postgres, redis, redpanda, qdrant, ml-service + their clients
+#   - egress   (outbound internet)      backend (Firebase / Razorpay test / Brevo), genai (optional LLM)
+#   - edge     (Caddy <-> apps)         caddy, frontend, backend
+# Credentials have no fallback values: `${VAR:?...}` makes compose refuse to start when one is unset.
+# =============================================================================
+name: recoveriq-staging
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Edge: TLS termination + reverse proxy (the only published ports)
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    environment:
+      STAGING_DOMAIN: ${STAGING_DOMAIN:?set STAGING_DOMAIN (e.g. staging.example.com)}
+      API_STAGING_DOMAIN: ${API_STAGING_DOMAIN:?set API_STAGING_DOMAIN (e.g. api-staging.example.com)}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL (Let's Encrypt account / expiry notices)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Data layer (private network only, no published ports)
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - data
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+      # redis-cli reads the password from here, so it never appears in the healthcheck command line.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\""]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - data
+    logging: *default-logging
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.1.8
+    restart: unless-stopped
+    # Single internal listener; clients on the private network use redpanda:9092.
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --overprovisioned
+      - --kafka-addr=internal://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda:9092
+      - --default-log-level=warn
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      # Genuine cluster health from the admin API (same check as CI); fails until the broker is healthy.
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:[[:space:]]+true'"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    networks:
+      - data
+    logging: *default-logging
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.0
+    restart: unless-stopped
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # The image ships no curl/wget: real HTTP GET /readyz over bash's /dev/tcp, healthy only on 200.
+      test:
+        - CMD-SHELL
+        - >-
+          timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 &&
+          printf "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 &&
+          head -n 1 <&3 | grep -q " 200 "'
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 10s
+    networks:
+      - data
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Internal inference services (private network only)
+  # ---------------------------------------------------------------------------
+  ml-service:
+    build:
+      context: ./ml-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: 8000
+      ENVIRONMENT: production
+      # Same variable as the backend's ML_INTERNAL_TOKEN below, so the two always match.
+      ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?set ML_INTERNAL_TOKEN}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - data
+    logging: *default-logging
+
+  genai-service:
+    build:
+      context: ./genai-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    environment:
+      PORT: 8001
+      ENVIRONMENT: production
+      # Same variable as the backend's GENAI_INTERNAL_TOKEN below, so the two always match.
+      GENAI_INTERNAL_TOKEN: ${GENAI_INTERNAL_TOKEN:?set GENAI_INTERNAL_TOKEN}
+      QDRANT_URL: http://qdrant:6333
+      # Optional (paid). Empty = deterministic agents + keyword playbook fallback, no LLM calls.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - data
+      - egress
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Backend API + all Kafka workers (exactly one replica)
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+      genai-service:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+
+      # Data stores (private network). Use URL-safe (hex) passwords: they are embedded in URLs.
+      DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_CLIENT_ID: recoveriq-backend-staging
+
+      # Internal services
+      ML_SERVICE_URL: http://ml-service:8000
+      GENAI_SERVICE_URL: http://genai-service:8001
+      ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?set ML_INTERNAL_TOKEN}
+      GENAI_INTERNAL_TOKEN: ${GENAI_INTERNAL_TOKEN:?set GENAI_INTERNAL_TOKEN}
+
+      # Browser origin, recovery-link base URL, proxy
+      FRONTEND_URL: https://${STAGING_DOMAIN:?set STAGING_DOMAIN}
+      CORS_ORIGINS: https://${STAGING_DOMAIN:?set STAGING_DOMAIN}
+      TRUST_PROXY: "1"   # exactly one proxy hop (Caddy) in front of the backend
+
+      # Secrets (staging-only values; production startup validation rejects missing/default ones)
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET (>= 32 chars)}
+      RECOVERY_LINK_SECRET: ${RECOVERY_LINK_SECRET:?set RECOVERY_LINK_SECRET}
+
+      # Google sign-in (optional): Firebase project whose ID tokens the backend accepts
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+
+      # Razorpay TEST MODE only (rzp_test_...). Empty = checkout unavailable; live keys are refused.
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+
+      # Workers: recovery + outcome consumers, outbox relay and lease sweeper ON; retry scheduler OFF
+      START_RECOVERY_WORKER: "true"
+      START_OUTCOME_WORKER: "true"
+      OUTBOX_RELAY_ENABLED: "true"
+      KAFKA_LEASE_SWEEPER_ENABLED: "true"
+      RETRY_SCHEDULER_ENABLED: "false"
+
+      # Purchase-failure simulator (/simulate). Off unless explicitly enabled for staging demos.
+      ENABLE_SIMULATION: ${ENABLE_SIMULATION:-false}
+
+      # Email delivery: OFF by default (links are created, nothing is sent)
+      BREVO_EMAIL_ENABLED: ${BREVO_EMAIL_ENABLED:-false}
+      BREVO_API_KEY: ${BREVO_API_KEY:-}
+      BREVO_SENDER_EMAIL: ${BREVO_SENDER_EMAIL:-}
+      BREVO_SENDER_NAME: ${BREVO_SENDER_NAME:-}
+      BREVO_SIMULATION_ALLOWED_RECIPIENTS: ${BREVO_SIMULATION_ALLOWED_RECIPIENTS:-}
+    # Readiness (Postgres + Redis + Kafka) - same probe as the Dockerfile HEALTHCHECK
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4000/health/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - data
+      - egress
+      - edge
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Frontend (Next.js). NEXT_PUBLIC_* are baked in at BUILD time.
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_BACKEND_URL: https://${API_STAGING_DOMAIN:?set API_STAGING_DOMAIN}/api
+        NEXT_PUBLIC_FIREBASE_API_KEY: ${NEXT_PUBLIC_FIREBASE_API_KEY:-}
+        NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ${NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN:-}
+        NEXT_PUBLIC_FIREBASE_PROJECT_ID: ${NEXT_PUBLIC_FIREBASE_PROJECT_ID:-}
+        NEXT_PUBLIC_FIREBASE_APP_ID: ${NEXT_PUBLIC_FIREBASE_APP_ID:-}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000 >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - edge
+    logging: *default-logging
+
+volumes:
+  postgres_data:
+  redis_data:
+  redpanda_data:
+  qdrant_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  # No internet access, no host exposure: data stores and internal services only.
+  data:
+    internal: true
+  # Outbound internet for services that call external APIs.
+  egress: {}
+  # Caddy <-> frontend/backend.
+  edge: {}
