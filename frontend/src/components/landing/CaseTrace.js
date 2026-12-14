@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
-const ROTATE_MS = 7000;
+const ROTATE_MS = 5500;
 const ROW_STAGGER_MS = 130;
 
 const VERDICT_STYLES = {
@@ -84,18 +84,18 @@ function TraceRow({ label, value, index }) {
 
 export default function CaseTrace() {
   const [activeIndex, setActiveIndex] = useState(0);
+  // Bumped on every tab click so the progress bar (and the countdown) restarts even on the active tab.
+  const [cycle, setCycle] = useState(0);
   const [hovering, setHovering] = useState(false);
-  const [pinned, setPinned] = useState(false);
+  const [keyboardFocus, setKeyboardFocus] = useState(false);
+  const paused = hovering || keyboardFocus;
 
-  useEffect(() => {
-    if (hovering || pinned) return undefined;
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined;
-
-    const timer = setInterval(() => {
-      setActiveIndex((index) => (index + 1) % CASES.length);
-    }, ROTATE_MS);
-    return () => clearInterval(timer);
-  }, [hovering, pinned]);
+  // The active tab's progress bar is the timer: when its fill animation ends, the next case shows.
+  // Pausing the CSS animation (hover / keyboard focus) therefore pauses the rotation in sync.
+  const advance = (event) => {
+    if (event.animationName !== 'case-tab-progress') return;
+    setActiveIndex((index) => (index + 1) % CASES.length);
+  };
 
   const active = CASES[activeIndex];
   const rows = [
@@ -107,26 +107,44 @@ export default function CaseTrace() {
   ];
 
   return (
-    <div onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
+    <div
+      className={paused ? 'case-tabs-paused' : undefined}
+      style={{ '--case-rotate-ms': `${ROTATE_MS}ms` }}
+      onMouseEnter={() => setHovering(true)}
+      onMouseLeave={() => setHovering(false)}
+      onFocus={(event) => setKeyboardFocus(event.target.matches(':focus-visible'))}
+      onBlur={() => setKeyboardFocus(false)}
+    >
       <div className="mb-3 flex flex-wrap gap-1.5" role="group" aria-label="Choose a sample case">
-        {CASES.map((item, index) => (
-          <button
-            key={item.id}
-            type="button"
-            aria-pressed={index === activeIndex}
-            onClick={() => {
-              setActiveIndex(index);
-              setPinned(true);
-            }}
-            className={`rounded-full border px-3 py-1.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
-              index === activeIndex
-                ? 'border-paper bg-paper text-ink'
-                : 'border-line text-muted hover:border-muted hover:text-paper'
-            }`}
-          >
-            {item.tab}
-          </button>
-        ))}
+        {CASES.map((item, index) => {
+          const isActive = index === activeIndex;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-pressed={isActive}
+              onClick={() => {
+                setActiveIndex(index);
+                setCycle((count) => count + 1);
+              }}
+              className={`relative overflow-hidden rounded-full border px-3 py-1.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal ${
+                isActive
+                  ? 'border-paper bg-paper text-ink'
+                  : 'border-line text-muted hover:border-muted hover:text-paper'
+              }`}
+            >
+              {item.tab}
+              {isActive && (
+                <span
+                  key={cycle}
+                  aria-hidden="true"
+                  className="case-tab-progress absolute inset-x-0 bottom-0 h-0.5 bg-signal-deep"
+                  onAnimationEnd={advance}
+                />
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <article className="case-file-edge relative bg-paper px-5 pb-8 pt-5 font-mono text-ink sm:px-7 sm:pt-6">
