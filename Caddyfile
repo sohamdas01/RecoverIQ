@@ -34,6 +34,24 @@
 {$API_STAGING_DOMAIN} {
 	import common_headers
 	encode zstd gzip
+	# Access log ONLY for the Razorpay checkout webhook; every other API path is skipped.
+	# Caddy never logs request bodies; secret-bearing headers are deleted.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Razorpay-Signature delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				resp_headers>Set-Cookie delete
+				request>uri delete
+				request>headers>Referer delete
+			}
+		}
+	}
+	@not_rzp_checkout_webhook not path /api/webhooks/razorpay-checkout
+	log_skip @not_rzp_checkout_webhook
 	# Caddy sets X-Forwarded-For / X-Forwarded-Proto; the backend trusts exactly one hop (TRUST_PROXY=1).
 	reverse_proxy backend:4000
 }
